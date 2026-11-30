@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { TAG_ICON_OPTIONS, type Tag, type TagList, type TagOverride, type TagRule } from '../../shared/contracts';
+import { RULE_PRIORITIES, TAG_ICON_OPTIONS, type RulePriority, type Tag, type TagList, type TagOverride, type TagRule } from '../../shared/contracts';
 import type { ApiEnv } from '../types';
 import { ApiError, invalid } from '../errors';
 import { textId, versionSchema } from './domain';
@@ -8,13 +8,14 @@ import { textId, versionSchema } from './domain';
 const nameSchema = z.string().transform(value => value.normalize('NFKC').replace(/\s+/gu, ' ').trim()).pipe(z.string().min(1).max(30));
 const keywordSchema = z.string().trim().min(1).max(100);
 const iconSchema = z.enum(TAG_ICON_OPTIONS.map(option => option.value) as [Tag['icon'], ...Tag['icon'][]]);
+const prioritySchema = z.enum(RULE_PRIORITIES).optional().default('normal');
 export const tagSchema = z.object({ id: textId, name: nameSchema, categoryId: textId, icon: iconSchema.optional().default('other'), position: z.number().int().min(0).max(1_000_000_000).optional().default(0), version: versionSchema.shape.version });
-export const tagRuleSchema = z.object({ id: textId, tagId: textId, keyword: keywordSchema, matchType: z.enum(['contains', 'exact']), version: versionSchema.shape.version });
+export const tagRuleSchema = z.object({ id: textId, tagId: textId, keyword: keywordSchema, matchType: z.enum(['contains', 'exact']), priority: prioritySchema, version: versionSchema.shape.version });
 
 export interface TagRow { id: string; name: string; category_id: string; icon: string | null; position: number; version: number }
-export interface TagRuleRow { id: string; tag_id: string; keyword: string; match_type: TagRule['matchType']; version: number }
+export interface TagRuleRow { id: string; tag_id: string; keyword: string; match_type: TagRule['matchType']; priority: RulePriority; version: number }
 export const toTag = (row: TagRow): Tag => ({ id: row.id, name: row.name, categoryId: row.category_id, icon: (TAG_ICON_OPTIONS.some(option => option.value === row.icon) ? row.icon : 'other') as Tag['icon'], position: Number(row.position ?? 0), version: row.version });
-export const toTagRule = (row: TagRuleRow): TagRule => ({ id: row.id, tagId: row.tag_id, keyword: row.keyword, matchType: row.match_type, version: row.version });
+export const toTagRule = (row: TagRuleRow): TagRule => ({ id: row.id, tagId: row.tag_id, keyword: row.keyword, matchType: row.match_type, priority: row.priority ?? 'normal', version: row.version });
 
 export async function listTags(db: D1Database): Promise<TagList> {
   const [tags, rules] = await db.batch([
@@ -72,17 +73,22 @@ tagRoutes.delete('/tags/:id', async c => {
   return (await c.env.DB.prepare('SELECT id FROM tags WHERE id=?').bind(c.req.param('id')).first()) ? conflict() : notFound();
 });
 
-const ruleInput = z.object({ keyword: keywordSchema, matchType: z.enum(['contains', 'exact']).default('contains') });
+const ruleInput = z.object({ keyword: keywordSchema, matchType: z.enum(['contains', 'exact']).default('contains'), priority: prioritySchema });
 tagRoutes.post('/tag-rules', async c => {
-  const { tagId, keyword, matchType } = ruleInput.extend({ tagId: textId }).parse(await c.req.json());
-  const row = await c.env.DB.prepare('INSERT INTO tag_rules(id,tag_id,keyword,match_type) VALUES(?,?,?,?) RETURNING *')
-    .bind(crypto.randomUUID(), tagId, keyword, matchType).first<TagRuleRow>().catch(explain);
+  const { tagId, keyword, matchType, priority } = ruleInput.extend({ tagId: textId }).parse(await c.req.json());
+  const row = await c.env.DB.prepare('INSERT INTO tag_rules(id,tag_id,keyword,match_type,priority) VALUES(?,?,?,?,?) RETURNING *')
+    .bind(crypto.randomUUID(), tagId, keyword, matchType, priority).first<TagRuleRow>().catch(explain);
   return c.json({ data: toTagRule(row!) }, 201);
 });
 tagRoutes.patch('/tag-rules/:id', async c => {
-  const { keyword, matchType, version } = ruleInput.extend({ version: versionSchema.shape.version }).parse(await c.req.json());
-  const row = await c.env.DB.prepare('UPDATE tag_rules SET keyword=?,match_type=?,version=version+1 WHERE id=? AND version=? RETURNING *')
-    .bind(keyword, matchType, c.req.param('id'), version).first<TagRuleRow>();
+  const { keyword, matchType, priority, version } = z.object({
+    keyword: keywordSchema.optional(),
+    matchType: z.enum(['contains', 'exact']).optional(),
+    priority: z.enum(RULE_PRIORITIES).optional(),
+    version: versionSchema.shape.version,
+  }).parse(await c.req.json());
+  const row = await c.env.DB.prepare('UPDATE tag_rules SET keyword=COALESCE(?,keyword),match_type=COALESCE(?,match_type),priority=COALESCE(?,priority),version=version+1 WHERE id=? AND version=? RETURNING *')
+    .bind(keyword ?? null, matchType ?? null, priority ?? null, c.req.param('id'), version).first<TagRuleRow>();
   if (row) return c.json({ data: toTagRule(row) });
   return (await c.env.DB.prepare('SELECT id FROM tag_rules WHERE id=?').bind(c.req.param('id')).first()) ? conflict() : notFound();
 });

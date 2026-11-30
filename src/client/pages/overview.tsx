@@ -244,8 +244,9 @@ function MetricLink({ label, facts, onView, viewLabel, disabled }: { label: stri
 const TAG_SHADES = [100, 78, 60, 46, 35, 27, 21, 16];
 type Segment = { key: string; name: string; amountCents: number; count: number; color: string; tile: React.ReactNode; hint: string; pick: () => void; expandable?: boolean };
 function CategorySpendCard({ summary: s, onPick, onOpen }: { summary: Summary; onPick: (categoryId: string, tagId?: string) => void; onOpen: (item: Transaction) => void }) {
-  const { bootstrap, navigate } = useApp();
-  const [focusId, setFocusId] = useState<string | null>(null);
+  const { bootstrap, location, navigate } = useApp();
+  const focusId = location.filters.categoryId ?? null;
+  const setFocusId = (categoryId: string | null) => navigate('/overview', categoryId ? { categoryId } : {}, location.month);
   const rows = s.categories.filter(c => c.amountCents > 0).sort((a, b) => b.amountCents - a.amountCents)
     .map(r => ({ ...r, category: bootstrap.categories.find(c => c.id === r.categoryId) }));
   const total = rows.reduce((a, r) => a + r.amountCents, 0);

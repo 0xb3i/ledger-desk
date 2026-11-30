@@ -16,7 +16,7 @@ import { backupBudgetSchema } from './budgets';
 import tagSeeds from './ledger/tag-seeds.json';
 
 const tagColumns = ['id', 'name', 'category_id', 'icon', 'position', 'version'];
-const tagRuleColumns = ['id', 'tag_id', 'keyword', 'match_type', 'version'];
+const tagRuleColumns = ['id', 'tag_id', 'keyword', 'match_type', 'priority', 'version'];
 
 const date = z.string().max(40).transform(normalizeDate);
 const sourceDetailsSchema = z.object({
@@ -261,8 +261,8 @@ backupRoutes.post('/backup/restore', async c => {
     ['id', 'name', 'kind', 'icon', 'color', 'version', 'name_key'], undefined, input.schemaVersion >= 4
       ? ['id', 'name', 'kind', 'icon', 'color', 'version', 'name_key'] : ['id', 'name', 'kind']);
   addTable('category_rules', backup.categoryRules.map(rule => ({ id: rule.id, keyword: rule.keyword,
-    match_type: rule.matchType, kind: rule.kind, category_id: rule.categoryId, enabled: rule.enabled ? 1 : 0, version: rule.version,
-  })), ['id', 'keyword', 'match_type', 'kind', 'category_id', 'enabled', 'version']);
+    match_type: rule.matchType, kind: rule.kind, category_id: rule.categoryId, enabled: rule.enabled ? 1 : 0, priority: rule.priority, version: rule.version,
+  })), ['id', 'keyword', 'match_type', 'kind', 'category_id', 'enabled', 'priority', 'version']);
   const rows = backup.transactions.map(transaction => {
     const receipt = receiptsByTransaction.get(transaction.id);
     return {
@@ -294,7 +294,7 @@ backupRoutes.post('/backup/restore', async c => {
   addTable('tags', tags.map(tag => ({ id: tag.id, name: tag.name, category_id: tag.categoryId,
     icon: tag.icon, position: tag.position, version: tag.version })), tagColumns);
   addTable('tag_rules', tagRules.filter(rule => tagsById.has(rule.tagId)).map(rule => ({ id: rule.id, tag_id: rule.tagId, keyword: rule.keyword,
-    match_type: rule.matchType, version: rule.version })), tagRuleColumns);
+    match_type: rule.matchType, priority: rule.priority, version: rule.version })), tagRuleColumns);
   // 手动指定的二级标签：账单与标签都存在时才补入，已有的手动指定保持现状。
   const transactionTags = 'transactionTags' in input ? input.transactionTags : [];
   for (const json of chunks(transactionTags.map(row => ({ transaction_id: row.transactionId, category_id: row.categoryId, tag_id: row.tagId })))) {

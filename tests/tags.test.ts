@@ -48,7 +48,8 @@ describe('二级标签匹配器', () => {
     { id: 't-dine', name: '堂食', categoryId: 'food', icon: 'other', position: 3, version: 1 },
     { id: 't-fruit', name: '水果', categoryId: 'food', icon: 'other', position: 1, version: 1 },
   ];
-  const rule = (id: string, tagId: string, keyword: string, matchType: TagRule['matchType'] = 'contains'): TagRule => ({ id, tagId, keyword, matchType, version: 1 });
+  const rule = (id: string, tagId: string, keyword: string, matchType: TagRule['matchType'] = 'contains', priority: TagRule['priority'] = 'normal'): TagRule =>
+    ({ id, tagId, keyword, matchType, priority, version: 1 });
   const rules = [rule('a', 't-takeout', '美团App'), rule('b', 't-dine', '美团App团购'), rule('c', 't-fruit', '百果园'), rule('d', 't-takeout', '饿了么'), rule('e', 't-dine', '微信支付')];
   const tx = (description: string, categoryId: string | null = 'food') => ({ categoryId, description, counterparty: '' });
   it('更具体的关键词优先，其余按标签顺序从上到下；只在当前分类下匹配', () => {
@@ -64,10 +65,24 @@ describe('二级标签匹配器', () => {
     expect(matchTag(tx('财付通-饿了么', null), tags, rules)).toBeNull();
     expect(matchTag(tx('寿司郎'), tags, rules)).toBeNull();
   });
-  it('完全一致的关键词只匹配整段名称', () => {
-    const exact = [rule('e', 't-fruit', '美团-美团App喜茶', 'exact')];
+  it('完全一致的关键词只匹配整段名称，且同等级内压过包含匹配', () => {
+    const exact = [rule('e', 't-fruit', '美团-美团App喜茶', 'exact'), rule('f', 't-takeout', '美团App', 'contains')];
     expect(matchTag(tx('美团-美团App喜茶'), tags, exact)?.name).toBe('水果');
-    expect(matchTag(tx('美团-美团App喜茶（大学路）'), tags, exact)).toBeNull();
+    expect(matchTag(tx('美团-美团App喜茶（大学路）'), tags, exact)?.name).toBe('外卖');
+  });
+  it('三级生效等级优先于标签顺序：新建靠后的常规标签可压过靠前的兜底平台词', () => {
+    const extraTags: Tag[] = [...tags, { id: 't-japanese', name: '日料', categoryId: 'food', icon: 'other', position: 10, version: 1 }];
+    const tiered = [
+      rule('p1', 't-takeout', '美团', 'contains', 'fallback'),
+      rule('p2', 't-dine', '微信支付', 'contains', 'fallback'),
+      rule('p3', 't-japanese', '寿司郎', 'contains', 'normal'),
+      rule('p4', 't-fruit', '特别指定', 'contains', 'high'),
+    ];
+    expect(matchTag(tx('财付通-微信支付-寿司郎'), extraTags, tiered)?.name).toBe('日料');
+    expect(matchTag(tx('美团-美团App寿司郎'), extraTags, tiered)?.name).toBe('日料');
+    expect(matchTag(tx('美团-美团App寿司郎特别指定'), extraTags, tiered)?.name).toBe('水果');
+    // 两者都是兜底时，仍按标签顺序外卖(2)优先于堂食(3)
+    expect(matchTag(tx('财付通-微信支付-美团'), extraTags, tiered)?.name).toBe('外卖');
   });
 });
 
@@ -117,7 +132,9 @@ describe('二级标签 API', () => {
     expect((await request('/tags', 'POST', { name: '奶茶', categoryId: 'food' })).status).toBe(409);
     expect((await request('/tags', 'POST', { name: '奶茶', categoryId: 'missing' })).status).toBe(422);
     const rule = await read<TagRule>(await request('/tag-rules', 'POST', { tagId: tag.id, keyword: '喜茶' }), 201);
-    expect(rule.matchType).toBe('contains');
+    expect(rule).toMatchObject({ matchType: 'contains', priority: 'normal' });
+    const lowered = await read<TagRule>(await request(`/tag-rules/${rule.id}`, 'PATCH', { priority: 'fallback', version: rule.version }));
+    expect(lowered).toMatchObject({ keyword: '喜茶', priority: 'fallback', version: 2 });
     const iconed = await read<Tag>(await request(`/tags/${tag.id}`, 'PATCH', { icon: 'soda', version: tag.version }));
     expect(iconed).toMatchObject({ name: '奶茶', icon: 'soda' });
     expect((await request(`/tags/${tag.id}`, 'PATCH', { icon: 'not-an-icon', version: iconed.version })).status).toBe(422);
@@ -194,7 +211,7 @@ describe('二级标签 API', () => {
     const replacement = await read<Tag>(await request('/tags', 'POST', { name: '外卖', categoryId: 'food' }), 201);
     await read(await request('/tags/food:drinks', 'PATCH', { name: '自定义饮品', icon: 'other', version: 1 }));
     await read(await request('/tags/food:drinks/move', 'POST', { direction: 'up' }));
-    await read(await request('/tag-rules/food:dine-in:1', 'PATCH', { keyword: '自定义关键词', matchType: 'exact', version: 1 }));
+    await read(await request('/tag-rules/food:dine-in:1', 'PATCH', { keyword: '自定义关键词', matchType: 'exact', priority: 'high', version: 1 }));
     await read(await request('/tag-rules/food:dine-in:2', 'DELETE', { version: 1 }));
     const transaction = await spend('指定外卖标签的账单', '20');
     const route = `/transactions/${transaction.id}`;

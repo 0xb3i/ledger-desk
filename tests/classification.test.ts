@@ -22,7 +22,7 @@ const create = (description: string, extra: Partial<TransactionInput> = {}, key:
 // A restored legacy rule can exist before history is reconciled.
 const restoreRule = (value: CategoryRuleInput = rule()) => db.prepare(`INSERT INTO category_rules(id,keyword,match_type,kind,category_id,enabled,version) VALUES(?,?,?,?,?,?,1)`)
   .bind(crypto.randomUUID(), value.keyword, value.matchType, value.kind, value.categoryId, value.enabled ? 1 : 0).run();
-const rule = (extra: Partial<CategoryRuleInput> = {}): CategoryRuleInput => ({ keyword: '测试商户', matchType: 'contains', kind: 'expense', categoryId: 'food', enabled: true, ...extra });
+const rule = (extra: Partial<CategoryRuleInput> = {}): CategoryRuleInput => ({ keyword: '测试商户', matchType: 'contains', kind: 'expense', categoryId: 'food', enabled: true, priority: 'normal', ...extra });
 
 describe('统一分类匹配', () => {
   it('微信转账类型在请求身份之后派生，重试与人工修正不改变原回执', async () => {
@@ -42,7 +42,7 @@ describe('统一分类匹配', () => {
     expect(await db.prepare('SELECT COUNT(*) FROM transactions').first('COUNT(*)')).toBe(1);
   });
   it('匹配归一化后的完整主体/摘要，用户规则优先，冲突不靠排序决定', () => {
-    const a: CategoryRule = { ...rule({ keyword: 'ＡＢＣ  商户', matchType: 'exact' }), id: 'a', source: 'user', version: 1 };
+    const a: CategoryRule = { ...rule({ keyword: 'ＡＢＣ  商户', matchType: 'exact' }), id: 'a', priority: 'normal', source: 'user', version: 1 };
     const tx = { kind: 'expense' as const, description: '餐饮', counterparty: 'abc\t商户' };
     expect(matchCategory(tx, [...builtinCategoryRules, a])).toMatchObject({ status: 'matched', rule: { id: 'a' } });
     expect(matchCategory({ ...tx, counterparty: 'abc 商户分店' }, [a])).toEqual({ status: 'unmatched' });
@@ -52,13 +52,35 @@ describe('统一分类匹配', () => {
     expect(matchCategory(tx, [a, { ...a, id: 'c' }])).toMatchObject({ status: 'matched' });
   });
   it('更具体的关键词优先：包含关系里长的赢，不论来源；互不包含时仍按用户优先与冲突处理', () => {
-    const meituan: CategoryRule = { ...rule({ keyword: '美团', categoryId: 'food' }), id: 'u-meituan', source: 'user', version: 1 };
+    const meituan: CategoryRule = { ...rule({ keyword: '美团', categoryId: 'food' }), id: 'u-meituan', priority: 'normal', source: 'user', version: 1 };
     expect(matchCategory({ kind: 'expense', description: '美团-美团骑行', counterparty: '' }, [...builtinCategoryRules, meituan]))
       .toMatchObject({ status: 'matched', rule: { categoryId: 'transport', keyword: '美团骑行' } });
     expect(matchCategory({ kind: 'expense', description: '美团-美团App喜茶', counterparty: '' }, [...builtinCategoryRules, meituan]))
       .toMatchObject({ status: 'matched', rule: { categoryId: 'food' } });
     const shop: CategoryRule = { ...meituan, id: 'u-shop', keyword: '超市', categoryId: 'shopping' };
     expect(matchCategory({ kind: 'expense', description: '美团超市', counterparty: '' }, [meituan, shop])).toEqual({ status: 'conflict' });
+  });
+  it('三级生效等级（优先 > 常规 > 兜底）与完全一致优先：平台兜底词不压过也不冲突于具体商户词', () => {
+    const meituanFallback: CategoryRule = { ...rule({ keyword: '美团', categoryId: 'food' }), id: 'u-meituan', priority: 'fallback', source: 'user', version: 1 };
+    const medicalNormal: CategoryRule = { ...rule({ keyword: '医疗', categoryId: 'health' }), id: 'u-medical', priority: 'normal', source: 'user', version: 1 };
+    const paotuiHigh: CategoryRule = { ...rule({ keyword: '跑腿', categoryId: 'other' }), id: 'u-paotui', priority: 'high', source: 'user', version: 1 };
+    const meituanFoodNormal: CategoryRule = { ...rule({ keyword: '美团外卖', categoryId: 'food' }), id: 'u-waimai', priority: 'normal', source: 'user', version: 1 };
+    expect(matchCategory({ kind: 'expense', description: '美团-美团App同晖医疗器械（杨浦店）', counterparty: '' }, [meituanFallback, medicalNormal]))
+      .toMatchObject({ status: 'matched', rule: { categoryId: 'health', keyword: '医疗' } });
+    expect(matchCategory({ kind: 'expense', description: '美团-美团App窝趣DIY拼豆手作', counterparty: '' }, [...builtinCategoryRules, meituanFallback]))
+      .toMatchObject({ status: 'matched', rule: { categoryId: 'leisure', keyword: '拼豆' } });
+    expect(matchCategory({ kind: 'expense', description: '美团-美团App益丰大药房', counterparty: '' }, [...builtinCategoryRules, meituanFallback]))
+      .toMatchObject({ status: 'matched', rule: { categoryId: 'health', keyword: '药房' } });
+    expect(matchCategory({ kind: 'expense', description: '美团-美团App汉堡王', counterparty: '' }, [...builtinCategoryRules, meituanFallback, medicalNormal]))
+      .toMatchObject({ status: 'matched', rule: { categoryId: 'food', keyword: '美团' } });
+    expect(matchCategory({ kind: 'expense', description: '美团外卖跑腿代购', counterparty: '' }, [meituanFallback, meituanFoodNormal, paotuiHigh]))
+      .toMatchObject({ status: 'matched', rule: { categoryId: 'other', keyword: '跑腿' } });
+    const exactFood: CategoryRule = { ...rule({ keyword: '特殊商户', matchType: 'exact', categoryId: 'other' }), id: 'u-exact', priority: 'normal', source: 'user', version: 1 };
+    const containsShop: CategoryRule = { ...rule({ keyword: '商户', matchType: 'contains', categoryId: 'shopping' }), id: 'u-contains', priority: 'normal', source: 'user', version: 1 };
+    expect(matchCategory({ kind: 'expense', description: '特殊商户', counterparty: '包含商户名' }, [containsShop, exactFood]))
+      .toMatchObject({ status: 'matched', rule: { categoryId: 'other', id: 'u-exact' } });
+    const taobaoFallback: CategoryRule = { ...rule({ keyword: '淘宝', categoryId: 'shopping' }), id: 'u-taobao', priority: 'fallback', source: 'user', version: 1 };
+    expect(matchCategory({ kind: 'expense', description: '美团淘宝联名卡', counterparty: '' }, [meituanFallback, taobaoFallback])).toEqual({ status: 'conflict' });
   });
   it('退款沿用支出分类，内部转账不参与；平台名不决定类别', () => {
     expect(matchCategory({ kind: 'refund', description: '商户拼豆退款', counterparty: '' }, builtinCategoryRules)).toMatchObject({ status: 'matched', rule: { categoryId: 'leisure' } });
@@ -364,5 +386,23 @@ describe('保存前草稿影响预览', () => {
     const preview = await previewCategoryRuleDraft(db, rule({ keyword: '待分类' }));
     expect(preview.changedCount).toBe(7);
     expect(preview.items.map(item => item.description)).toEqual(['待分类7', '待分类6', '待分类5', '待分类4', '待分类3']);
+  });
+  it('调整规则生效等级会立即预览并重算历史账单', async () => {
+    const medical = (await create('美团-美团App同晖医疗器械（杨浦店）')).transaction;
+    const burger = (await create('美团-美团App汉堡王')).transaction;
+    const beads = (await create('美团-美团App窝趣DIY拼豆手作')).transaction;
+    const meituan = await createCategoryRule(db, rule({ keyword: '美团', categoryId: 'food', priority: 'normal' }));
+    await createCategoryRule(db, rule({ keyword: '医疗', categoryId: 'health', priority: 'normal' }));
+    expect(await db.prepare('SELECT category_id FROM transactions WHERE id=?').bind(medical.id).first('category_id')).toBeNull();
+    expect(await db.prepare('SELECT category_id FROM transactions WHERE id=?').bind(beads.id).first('category_id')).toBe('food');
+    const preview = await previewCategoryRuleDraft(db, { ...meituan, priority: 'fallback' }, { id: meituan.id, version: meituan.version });
+    expect(preview.changedCount).toBe(2);
+    expect(preview.conflictCount).toBe(0);
+    const updated = await updateCategoryRule(db, meituan.id, { ...meituan, priority: 'fallback' }, meituan.version);
+    expect(updated.priority).toBe('fallback');
+    expect(updated.updatedTransactions).toBe(2);
+    expect(await db.prepare('SELECT category_id FROM transactions WHERE id=?').bind(medical.id).first('category_id')).toBe('health');
+    expect(await db.prepare('SELECT category_id FROM transactions WHERE id=?').bind(beads.id).first('category_id')).toBe('leisure');
+    expect(await db.prepare('SELECT category_id FROM transactions WHERE id=?').bind(burger.id).first('category_id')).toBe('food');
   });
 });

@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { ChevronRight, CircleHelp, MoreHorizontal, Pencil, Plus, Shapes, Trash2, Wand2, X } from 'lucide-react';
 import { toast } from 'sonner';
-import type { Category, CategoryList, CategoryRule, CategoryRuleDeleteResult, CategoryRuleList, CategoryRuleMutationResult, Summary, TransactionPage } from '../../shared/contracts';
+import { RULE_PRIORITY_LABELS, RULE_PRIORITY_RANK, type Category, type CategoryList, type CategoryRule, type CategoryRuleDeleteResult, type CategoryRuleList, type CategoryRuleMutationResult, type Summary, type TransactionPage } from '../../shared/contracts';
 import { api, errorMessage, RequestError, useResource } from '@/lib/api';
 import { useApp } from '@/lib/app';
 import { CategoryDot, CategoryTile } from '@/lib/category';
@@ -203,7 +203,8 @@ function CategoryWorkspace({ category: c, rules, highlightQuery, onChanged, onDe
   const [removeRule, setRemoveRule] = useState<CategoryRule | null>(null);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
-  const custom = rules.filter(r => !builtin(r)), builtins = rules.filter(builtin);
+  const byPriority = (a: CategoryRule, b: CategoryRule) => RULE_PRIORITY_RANK[b.priority] - RULE_PRIORITY_RANK[a.priority] || a.keyword.localeCompare(b.keyword, 'zh-CN');
+  const custom = rules.filter(r => !builtin(r)).sort(byPriority), builtins = rules.filter(builtin).sort(byPriority);
   // 从总览「设置标签」跳转时带 tab=tags，直接打开二级标签
   const [panel, setPanel] = useState<'rules' | 'tags'>(location.filters.tab === 'tags' ? 'tags' : 'rules');
   const tagCount = (bootstrap.tags ?? []).filter(t => t.categoryId === c.id).length;
@@ -214,7 +215,7 @@ function CategoryWorkspace({ category: c, rules, highlightQuery, onChanged, onDe
     setBusy(rule.id); setError('');
     try {
       const result = await api<CategoryRuleMutationResult>(`/category-rules/${encodeURIComponent(rule.id)}`, {
-        method: 'PATCH', body: { keyword: rule.keyword, matchType: rule.matchType, kind: rule.kind, categoryId: rule.categoryId, enabled: !rule.enabled, version: rule.version },
+        method: 'PATCH', body: { keyword: rule.keyword, matchType: rule.matchType, kind: rule.kind, categoryId: rule.categoryId, enabled: !rule.enabled, priority: rule.priority, version: rule.version },
       });
       toast.success(resultText(rule.enabled ? '规则已停用' : '规则已启用', result.updatedTransactions));
       onChanged();
@@ -233,6 +234,7 @@ function CategoryWorkspace({ category: c, rules, highlightQuery, onChanged, onDe
   const ruleRow = (r: CategoryRule) => {
     const matched = Boolean(highlightQuery && norm(r.keyword).includes(highlightQuery));
     const meta = [
+      r.priority !== 'normal' && RULE_PRIORITY_LABELS[r.priority].label,
       r.matchType === 'exact' && '完全一致',
       r.kind === 'income' && '收入',
       builtin(r) && r.source === 'user' && '已调整',
@@ -244,7 +246,7 @@ function CategoryWorkspace({ category: c, rules, highlightQuery, onChanged, onDe
         {meta ? <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{meta}</span> : <span className="flex-1" />}
         <div className="flex shrink-0 items-center gap-0.5">
           <Button variant="ghost" size="icon-sm" className="size-7 opacity-50 group-hover/row:opacity-100" aria-label={`编辑规则：${r.keyword}`} disabled={!!busy}
-            onClick={() => onEditRule({ rule: r, draft: { keyword: r.keyword, matchType: r.matchType, kind: r.kind, categoryId: r.categoryId, enabled: r.enabled } })}><Pencil /></Button>
+            onClick={() => onEditRule({ rule: r, draft: { keyword: r.keyword, matchType: r.matchType, kind: r.kind, categoryId: r.categoryId, enabled: r.enabled, priority: r.priority } })}><Pencil /></Button>
           {!builtin(r) && <Button variant="ghost" size="icon-sm" className="size-7 opacity-50 group-hover/row:opacity-100" aria-label={`删除规则：${r.keyword}`} disabled={!!busy} onClick={() => setRemoveRule(r)}><Trash2 /></Button>}
           <Switch className="ml-0.5 scale-85 origin-right" checked={r.enabled} disabled={!!busy} aria-label={`启用规则：${r.keyword}`} onCheckedChange={() => toggle(r)} />
         </div>
@@ -302,7 +304,7 @@ function CategoryWorkspace({ category: c, rules, highlightQuery, onChanged, onDe
         <CardHeader className="border-b px-4 py-3.5 [.border-b]:pb-3.5">
           <CardTitle className="flex items-center gap-2 text-base">
             自动归类规则<Badge variant="secondary" className="tabular-nums">{rules.length}</Badge>
-            <HelpHint>账单名称或对方包含关键词时自动归入「{c.name}」。多条命中时更具体的关键词优先，比如「美团骑行」优先于「美团」。</HelpHint>
+            <HelpHint>账单名称或对方包含关键词时自动归入「{c.name}」。多条命中时按「优先 &gt; 常规 &gt; 兜底」生效；同级内完全一致优先于包含，更长的具体词优先于短词（如「美团骑行」优先于「美团」）。建议把美团、淘宝等综合平台设为兜底。</HelpHint>
           </CardTitle>
           <CardAction>
             <Button variant="outline" size="sm" className="h-7 px-2.5 text-xs" onClick={() => onEditRule({ rule: null, draft: { ...EMPTY_RULE, kind: ruleKind, categoryId: c.id } })}>

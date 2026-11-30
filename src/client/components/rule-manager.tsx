@@ -1,8 +1,8 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { toast } from 'sonner';
 import {
-  getTransactionCashflowKind, type CategoryApplyResult, type CategoryPreview, type CategoryRule,
-  type CategoryRuleDraftPreview, type CategoryRuleInput, type CategoryRuleMutationResult,
+  getTransactionCashflowKind, RULE_PRIORITIES, RULE_PRIORITY_LABELS, type CategoryApplyResult, type CategoryPreview, type CategoryRule,
+  type CategoryRuleDraftPreview, type CategoryRuleInput, type CategoryRuleMutationResult, type RulePriority,
 } from '../../shared/contracts';
 import { api, errorMessage, RequestError, useResource } from '@/lib/api';
 import { useApp } from '@/lib/app';
@@ -19,7 +19,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Field, FieldGroup, FieldLabel } from '@/components/ui/field';
 import { ErrorState, PageLoading } from './states';
 
-export const EMPTY_RULE: CategoryRuleInput = { keyword: '', matchType: 'contains', kind: 'expense', categoryId: '', enabled: true };
+export const EMPTY_RULE: CategoryRuleInput = { keyword: '', matchType: 'contains', kind: 'expense', categoryId: '', enabled: true, priority: 'normal' };
 const PREVIEW_LIMIT = 30;
 export const builtin = (rule: CategoryRule) => rule.id.startsWith('builtin:');
 export const resultText = (message: string, updated: number) => updated ? `${message}，已更新 ${updated} 笔历史账单` : `${message}，历史账单无需更新`;
@@ -27,7 +27,7 @@ export const resultText = (message: string, updated: number) => updated ? `${mes
 /* 规则编辑：输入时实时预览会改变哪些历史账单 */
 export function RuleEditor({ rule, initial, onClose, onSaved }: { rule: CategoryRule | null; initial: CategoryRuleInput; onClose: () => void; onSaved: () => void }) {
   const { bootstrap } = useApp();
-  const [draft, setDraft] = useState(initial);
+  const [draft, setDraft] = useState<CategoryRuleInput & { priority: RulePriority }>(() => ({ ...EMPTY_RULE, ...initial, priority: initial.priority ?? 'normal' }));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [preview, setPreview] = useState<{ key: string; data: CategoryRuleDraftPreview | null; error: string }>({ key: '', data: null, error: '' });
@@ -92,6 +92,15 @@ export function RuleEditor({ rule, initial, onClose, onSaved }: { rule: Category
                 </Select>
               </Field>
             </div>
+            <Field>
+              <FieldLabel>生效等级</FieldLabel>
+              <ToggleGroup type="single" variant="outline" value={draft.priority} onValueChange={v => v && setDraft({ ...draft, priority: v as RulePriority })} disabled={busy}>
+                {RULE_PRIORITIES.map(level => (
+                  <ToggleGroupItem key={level} value={level} className="px-3">{RULE_PRIORITY_LABELS[level].label}</ToggleGroupItem>
+                ))}
+              </ToggleGroup>
+              <p className="text-xs text-muted-foreground">{RULE_PRIORITY_LABELS[draft.priority].desc}</p>
+            </Field>
             <Field orientation="horizontal">
               <FieldLabel htmlFor="rule-enabled" className="flex-1">启用这条规则</FieldLabel>
               <Switch id="rule-enabled" checked={draft.enabled} onCheckedChange={enabled => setDraft({ ...draft, enabled })} disabled={busy} />

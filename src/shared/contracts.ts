@@ -68,10 +68,18 @@ export function defaultCategoryAppearance(id: string): Pick<Category, 'icon' | '
   return defaults[id] ?? { icon: 'other', color: 'slate' };
 }
 export type CategorySource = 'unclassified' | 'manual' | 'rule';
+export const RULE_PRIORITIES = ['high', 'normal', 'fallback'] as const;
+export type RulePriority = typeof RULE_PRIORITIES[number];
+export const RULE_PRIORITY_RANK: Record<RulePriority, number> = { fallback: 1, normal: 2, high: 3 };
+export const RULE_PRIORITY_LABELS: Record<RulePriority, { label: string; desc: string }> = {
+  high: { label: '优先', desc: '特例覆盖，高于常规与兜底规则' },
+  normal: { label: '常规', desc: '具体商户或品类词（默认）' },
+  fallback: { label: '兜底', desc: '美团、淘宝等综合平台词，仅在未命中更高规则时生效' },
+};
 export interface CategoryRuleInput {
-  keyword: string; matchType: 'contains' | 'exact'; kind: 'expense' | 'income'; categoryId: string; enabled: boolean;
+  keyword: string; matchType: 'contains' | 'exact'; kind: 'expense' | 'income'; categoryId: string; enabled: boolean; priority?: RulePriority;
 }
-export interface CategoryRule extends CategoryRuleInput { id: string; source: 'builtin' | 'user'; version: number }
+export interface CategoryRule extends Omit<CategoryRuleInput, 'priority'> { id: string; priority: RulePriority; source: 'builtin' | 'user'; version: number }
 export type CategoryRuleMutationResult = CategoryRule & { updatedTransactions: number };
 export interface CategoryRuleDeleteResult { deleted: true; updatedTransactions: number }
 export interface CategoryRuleList { items: CategoryRule[] }
@@ -154,7 +162,7 @@ export interface Device {
 }
 /** 二级标签：挂在一级分类下，由关键词规则在读取时推导，不写入账单 */
 export interface Tag { id: string; name: string; categoryId: string; icon: TagIcon; position: number; version: number }
-export interface TagRule { id: string; tagId: string; keyword: string; matchType: 'contains' | 'exact'; version: number }
+export interface TagRule { id: string; tagId: string; keyword: string; matchType: 'contains' | 'exact'; priority: RulePriority; version: number }
 export interface TagList { tags: Tag[]; rules: TagRule[] }
 export interface TagOverride { categoryId: string; tagId: string | null }
 export interface Bootstrap {

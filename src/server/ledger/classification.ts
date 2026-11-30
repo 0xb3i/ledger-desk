@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { getTransactionCashflowKind, type TransferDirection } from '../../shared/contracts';
+import { getTransactionCashflowKind, RULE_PRIORITIES, RULE_PRIORITY_RANK, type RulePriority, type TransferDirection } from '../../shared/contracts';
 import type { Category, CategoryPreview, CategoryPreviewItem, CategoryRule, CategoryRuleInput, CategoryRuleMutationResult, CategoryRuleDeleteResult, CategoryRuleDraftPreview, TransactionKind } from '../../shared/contracts';
 import type { ApiEnv } from '../types';
 import { ApiError, invalid } from '../errors';
@@ -10,14 +10,15 @@ import { mapCategory } from './categories';
 export const categoryRuleInputSchema = z.object({
   keyword: z.string().trim().min(1).max(100), matchType: z.enum(['contains', 'exact']),
   kind: z.enum(['expense', 'income']), categoryId: textId, enabled: z.boolean(),
+  priority: z.enum(RULE_PRIORITIES).default('normal'),
 });
 export interface CategoryRuleRow {
   id: string; keyword: string; match_type: CategoryRule['matchType']; kind: CategoryRule['kind'];
-  category_id: string; enabled: number; version: number;
+  category_id: string; enabled: number; priority: RulePriority; version: number;
 }
 export function toCategoryRule(row: CategoryRuleRow): CategoryRule {
   return { id: row.id, keyword: row.keyword, matchType: row.match_type, kind: row.kind,
-    categoryId: row.category_id, enabled: row.enabled === 1, source: 'user', version: row.version };
+    categoryId: row.category_id, enabled: row.enabled === 1, priority: row.priority ?? 'normal', source: 'user', version: row.version };
 }
 
 const builtinDefinitions: [string, string, string][] = [
@@ -29,7 +30,7 @@ const builtinDefinitions: [string, string, string][] = [
   ['health:pharmacy', '药房', 'health'], ['health:hospital', '医院', 'health'], ['learning:bookshop', '书店', 'learning'],
 ];
 export const builtinCategoryRules: readonly CategoryRule[] = builtinDefinitions.map(([id, keyword, categoryId]) => ({
-  id: `builtin:${id}`, keyword, categoryId, matchType: 'contains', kind: 'expense', enabled: true, source: 'builtin', version: 1,
+  id: `builtin:${id}`, keyword, categoryId, matchType: 'contains', kind: 'expense', enabled: true, priority: 'normal', source: 'builtin', version: 1,
 }));
 const isBuiltinId = (id: string) => builtinCategoryRules.some(rule => rule.id === id);
 
@@ -58,18 +59,30 @@ export function matchCategory(input: { kind: TransactionKind; transferDirection?
     const keyword = normalizeCategoryText(rule.keyword);
     return keyword.length > 0 && (rule.matchType === 'exact' ? value === keyword : value.includes(keyword));
   }));
-  // 更具体的关键词优先：两个命中的关键词若一个包含另一个（如「美团骑行」⊃「美团」），只保留更具体的那个，
-  // 不论来源；互不包含的再按「用户规则优先于内置规则」处理，仍指向不同分类时判为冲突。
-  const specific = matches.filter(rule => {
+  if (!matches.length) return { status: 'unmatched' };
+  // 1. 规则生效等级优先：优先 (high) > 常规 (normal) > 兜底 (fallback)，综合平台兜底词不压过也不冲突于具体商户/品类词。
+  const maxRank = Math.max(...matches.map(rule => RULE_PRIORITY_RANK[rule.priority ?? 'normal']));
+  const tiered = matches.filter(rule => RULE_PRIORITY_RANK[rule.priority ?? 'normal'] === maxRank);
+  // 2. 同等级内，完全一致 (exact) 优先于包含 (contains)。
+  const exacts = tiered.filter(rule => rule.matchType === 'exact');
+  const byMatchType = exacts.length ? exacts : tiered;
+  // 3. 同等级同匹配方式内，更具体的关键词优先（如「美团骑行」⊃「美团」），不论来源；
+  //    互不包含的再按「用户规则优先于内置规则」处理，仍指向不同分类时判为冲突（留待不确定/手工选择）。
+  const specific = byMatchType.filter(rule => {
     const keyword = normalizeCategoryText(rule.keyword);
-    return !matches.some(other => { const longer = normalizeCategoryText(other.keyword); return longer.length > keyword.length && longer.includes(keyword); });
+    return !byMatchType.some(other => { const longer = normalizeCategoryText(other.keyword); return longer.length > keyword.length && longer.includes(keyword); });
   });
   const users = specific.filter(rule => rule.source === 'user');
   const candidates = users.length ? users : specific;
   if (!candidates.length) return { status: 'unmatched' };
   if (new Set(candidates.map(rule => rule.categoryId)).size > 1) return { status: 'conflict' };
-  // Stable attribution when several rules agree; it never decides between categories.
-  return { status: 'matched', rule: [...candidates].sort((a, b) => a.id.localeCompare(b.id, 'en'))[0] };
+  // Stable attribution when several rules agree: prefer the more informative longer keyword, then id.
+  return {
+    status: 'matched',
+    rule: [...candidates].sort((a, b) =>
+      normalizeCategoryText(b.keyword).length - normalizeCategoryText(a.keyword).length || a.id.localeCompare(b.id, 'en')
+    )[0],
+  };
 }
 
 function ruleConflict(): never { throw new ApiError(409, 'RULE_VERSION_CONFLICT', '账单或规则已发生变化，请刷新后重新操作。'); }
@@ -157,9 +170,9 @@ export async function createCategoryRule(db: D1Database, input: CategoryRuleInpu
   const value = categoryRuleInputSchema.parse(input), state = await readClassificationState(db);
   validateCategoryFromState(state, value);
   const next: CategoryRuleRow = { id: crypto.randomUUID(), keyword: value.keyword, match_type: value.matchType,
-    kind: value.kind, category_id: value.categoryId, enabled: value.enabled ? 1 : 0, version: 1 };
-  const mutation = db.prepare(`INSERT INTO category_rules(id,keyword,match_type,kind,category_id,enabled,version)
-    VALUES(?,?,?,?,?,?,1)`).bind(next.id, next.keyword, next.match_type, next.kind, next.category_id, next.enabled);
+    kind: value.kind, category_id: value.categoryId, enabled: value.enabled ? 1 : 0, priority: value.priority, version: 1 };
+  const mutation = db.prepare(`INSERT INTO category_rules(id,keyword,match_type,kind,category_id,enabled,priority,version)
+    VALUES(?,?,?,?,?,?,?,1)`).bind(next.id, next.keyword, next.match_type, next.kind, next.category_id, next.enabled, next.priority);
   return saveRule(db, state, next, mutation);
 }
 export async function updateCategoryRule(db: D1Database, id: string, input: CategoryRuleInput, version: number): Promise<CategoryRuleMutationResult> {
@@ -169,12 +182,12 @@ export async function updateCategoryRule(db: D1Database, id: string, input: Cate
   if (current.version !== version) ruleConflict();
   validateCategoryFromState(state, value);
   const next: CategoryRuleRow = { id, keyword: value.keyword, match_type: value.matchType, kind: value.kind,
-    category_id: value.categoryId, enabled: value.enabled ? 1 : 0, version: version + 1 };
+    category_id: value.categoryId, enabled: value.enabled ? 1 : 0, priority: value.priority, version: version + 1 };
   const mutation = current.source === 'builtin'
-    ? db.prepare(`INSERT INTO category_rules(id,keyword,match_type,kind,category_id,enabled,version)
-        VALUES(?,?,?,?,?,?,?)`).bind(id, next.keyword, next.match_type, next.kind, next.category_id, next.enabled, next.version)
-    : db.prepare(`UPDATE category_rules SET keyword=?,match_type=?,kind=?,category_id=?,enabled=?,version=? WHERE id=? AND version=?`)
-        .bind(next.keyword, next.match_type, next.kind, next.category_id, next.enabled, next.version, id, version);
+    ? db.prepare(`INSERT INTO category_rules(id,keyword,match_type,kind,category_id,enabled,priority,version)
+        VALUES(?,?,?,?,?,?,?,?)`).bind(id, next.keyword, next.match_type, next.kind, next.category_id, next.enabled, next.priority, next.version)
+    : db.prepare(`UPDATE category_rules SET keyword=?,match_type=?,kind=?,category_id=?,enabled=?,priority=?,version=? WHERE id=? AND version=?`)
+        .bind(next.keyword, next.match_type, next.kind, next.category_id, next.enabled, next.priority, next.version, id, version);
   return saveRule(db, state, next, mutation);
 }
 export async function deleteCategoryRule(db: D1Database, id: string, version: number): Promise<CategoryRuleDeleteResult> {
@@ -210,7 +223,7 @@ export async function previewCategoryRuleDraft(db: D1Database, input: CategoryRu
   }
   const next: CategoryRuleRow = { id: editing?.id ?? crypto.randomUUID(), keyword: value.keyword,
     match_type: value.matchType, kind: value.kind, category_id: value.categoryId,
-    enabled: value.enabled ? 1 : 0, version: editing ? editing.version + 1 : 1 };
+    enabled: value.enabled ? 1 : 0, priority: value.priority, version: editing ? editing.version + 1 : 1 };
   const rules = effectiveRules([...state.ruleRows.filter(rule => rule.id !== next.id), next], state.categories);
   const plan = await classificationPlan(state, rules);
   // Predict visible category changes only: equivalent-rule attribution can depend on a new rule's eventual UUID.

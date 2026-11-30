@@ -40,7 +40,7 @@ function migratedRules(state: ClassificationState, rules: CategoryRule[], replac
   const movedIds = new Set(rules.map(rule => rule.id));
   return [...state.ruleRows.filter(row => !movedIds.has(row.id)), ...rules.map(rule => ({
     id: rule.id, keyword: rule.keyword, match_type: rule.matchType, kind: rule.kind,
-    category_id: replacementId, enabled: rule.enabled ? 1 : 0, version: rule.version + 1,
+    category_id: replacementId, enabled: rule.enabled ? 1 : 0, priority: rule.priority, version: rule.version + 1,
   }))];
 }
 
@@ -88,9 +88,9 @@ export async function deleteCategory(db: D1Database, id: string, snapshot: strin
   if (replacementCategoryId) {
     const movedIds = new Set(context.rules.map(rule => rule.id));
     for (const rule of plan.nextRules.filter(row => movedIds.has(row.id))) {
-      statements.push(db.prepare(`INSERT INTO category_rules(id,keyword,match_type,kind,category_id,enabled,version)
-        VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET category_id=excluded.category_id,version=excluded.version`)
-        .bind(rule.id, rule.keyword, rule.match_type, rule.kind, rule.category_id, rule.enabled, rule.version));
+      statements.push(db.prepare(`INSERT INTO category_rules(id,keyword,match_type,kind,category_id,enabled,priority,version)
+        VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET category_id=excluded.category_id,priority=excluded.priority,version=excluded.version`)
+        .bind(rule.id, rule.keyword, rule.match_type, rule.kind, rule.category_id, rule.enabled, rule.priority, rule.version));
     }
     statements.push(db.prepare(`UPDATE transactions SET category_id=?,category_source='manual',category_rule_id=NULL,
       category_rule_keyword=NULL,updated_at=?,version=version+1 WHERE category_id=?`)

@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { ArrowDown, ArrowUp, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
-import { TAG_ICON_OPTIONS, type Category, type Tag, type TagIcon, type TagRule } from '../../shared/contracts';
+import { RULE_PRIORITIES, RULE_PRIORITY_LABELS, TAG_ICON_OPTIONS, type Category, type RulePriority, type Tag, type TagIcon, type TagRule } from '../../shared/contracts';
 import { api, errorMessage } from '@/lib/api';
 import { useApp } from '@/lib/app';
 import { TAG_ICONS, TagTile } from '@/lib/category';
@@ -37,7 +37,7 @@ export function TagManager({ category }: { category: Category }) {
     <Card className="gap-0 overflow-hidden py-0">
       <CardHeader className="border-b px-4 py-3.5 [.border-b]:pb-3.5">
         <CardTitle className="flex items-center gap-2 text-base">二级标签<Badge variant="secondary" className="tabular-nums">{tags.length}</Badge>
-          <HelpHint>「{category.name}」的账单名称包含关键词时细分到对应标签。同时命中多个时，更具体的关键词优先（如「美团App团购」优先于「美团App」），其余以排在上面的为准；没命中的归入「其他」。单笔账单可在详情里手动改。</HelpHint>
+          <HelpHint>「{category.name}」的账单名称包含关键词时细分到对应标签。多条命中时按「优先 &gt; 常规 &gt; 兜底」生效；同级内更具体的关键词优先，其余以排在上面的为准；没命中的归入「其他」。点击关键词可切换生效等级，单笔账单也可在详情里手动改。</HelpHint>
         </CardTitle>
         <CardAction>
           <Button variant="outline" size="sm" className="h-7 px-2.5 text-xs" disabled={busy} onClick={() => setAdding(true)}><Plus />添加标签</Button>
@@ -97,14 +97,7 @@ function TagRow({ tag, rules, busy, run, onRemove, onMove, first, last }: {
       </div>
       <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
         {shown.map(rule => (
-          <span key={rule.id} className="group/kw inline-flex h-6 items-center gap-0.5 rounded-md bg-muted pl-2 pr-1 text-[13px] text-foreground/80">
-            {rule.keyword}{rule.matchType === 'exact' && <span className="text-xs text-muted-foreground">（完全一致）</span>}
-            <button type="button" aria-label={`删除关键词：${rule.keyword}`} disabled={busy}
-              onClick={() => run(() => api(`/tag-rules/${encodeURIComponent(rule.id)}`, { method: 'DELETE', body: { version: rule.version } }))}
-              className="grid size-4 place-items-center rounded text-muted-foreground/60 transition-colors hover:bg-background hover:text-foreground">
-              <X className="size-3" />
-            </button>
-          </span>
+          <TagKeywordChip key={rule.id} rule={rule} busy={busy} run={run} />
         ))}
         {rules.length > PREVIEW && (
           <button type="button" onClick={() => setExpanded(!expanded)}
@@ -123,6 +116,48 @@ function TagRow({ tag, rules, busy, run, onRemove, onMove, first, last }: {
         )}
       </div>
     </div>
+  );
+}
+
+/* 关键词标签：点击文字可切换生效等级（优先 / 常规 / 兜底） */
+function TagKeywordChip({ rule, busy, run }: {
+  rule: TagRule; busy: boolean; run: (task: () => Promise<unknown>, message?: string) => Promise<boolean>;
+}) {
+  const [open, setOpen] = useState(false);
+  const priority = rule.priority ?? 'normal';
+  return (
+    <span className="group/kw inline-flex h-6 items-center gap-0.5 rounded-md bg-muted pl-2 pr-1 text-[13px] text-foreground/80">
+      <Popover open={open} onOpenChange={setOpen}>
+        <PopoverTrigger asChild>
+          <button type="button" disabled={busy} title={`点击调整「${rule.keyword}」生效等级（当前：${RULE_PRIORITY_LABELS[priority].label}）`}
+            className="inline-flex items-center gap-1 rounded text-left outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50">
+            <span>{rule.keyword}</span>
+            {rule.matchType === 'exact' && <span className="text-xs text-muted-foreground">（完全一致）</span>}
+            {priority !== 'normal' && <span className="text-[11px] text-muted-foreground">{RULE_PRIORITY_LABELS[priority].label}</span>}
+          </button>
+        </PopoverTrigger>
+        <PopoverContent align="start" className="w-56 p-1.5">
+          <div className="grid gap-0.5">
+            {RULE_PRIORITIES.map(level => (
+              <button key={level} type="button" disabled={busy}
+                onClick={() => {
+                  setOpen(false);
+                  if (level !== priority) run(() => api(`/tag-rules/${encodeURIComponent(rule.id)}`, { method: 'PATCH', body: { priority: level, version: rule.version } }));
+                }}
+                className={`flex flex-col rounded-md px-2 py-1.5 text-left transition-colors hover:bg-accent ${level === priority ? 'bg-accent/70 font-medium' : ''}`}>
+                <span className="text-xs text-foreground">{RULE_PRIORITY_LABELS[level].label}{level === priority ? '（当前）' : ''}</span>
+                <span className="text-[11px] text-muted-foreground">{RULE_PRIORITY_LABELS[level].desc}</span>
+              </button>
+            ))}
+          </div>
+        </PopoverContent>
+      </Popover>
+      <button type="button" aria-label={`删除关键词：${rule.keyword}`} disabled={busy}
+        onClick={() => run(() => api(`/tag-rules/${encodeURIComponent(rule.id)}`, { method: 'DELETE', body: { version: rule.version } }))}
+        className="grid size-4 place-items-center rounded text-muted-foreground/60 transition-colors hover:bg-background hover:text-foreground">
+        <X className="size-3" />
+      </button>
+    </span>
   );
 }
 
