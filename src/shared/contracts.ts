@@ -64,6 +64,7 @@ export function defaultCategoryAppearance(id: string): Pick<Category, 'icon' | '
     health: { icon: 'health', color: 'green' }, leisure: { icon: 'ticket', color: 'clay' },
     learning: { icon: 'learning', color: 'sand' }, salary: { icon: 'salary', color: 'green' },
     'other-income': { icon: 'wallet', color: 'green' }, other: { icon: 'other', color: 'slate' },
+    aa: { icon: 'wallet', color: 'sand' },
   };
   return defaults[id] ?? { icon: 'other', color: 'slate' };
 }
@@ -99,6 +100,20 @@ export interface SourceDetails {
   transactionTimeRaw?: string; balance?: string;
 }
 export interface RefundAdjustment { refundedCents: number; netExpenseCents: number; refundExpenseId: string | null }
+/** 内置收入类目「AA 钱」的固定 ID */
+export const AA_CATEGORY_ID = 'aa';
+/**
+ * AA 抵扣：朋友转回来的 AA 钱抵扣到一笔支出，读取时投影，不改原始账目。
+ * 支出侧：offsetCents 为收到的 AA 合计，netCents 为扣除退款与 AA 后的实际支出，expenseId 为 null。
+ * 收款侧：offsetCents 为抵扣进支出的部分，netCents 为仍计入收入的剩余部分，expenseId 为对应支出。
+ */
+export interface AaAdjustment { offsetCents: number; netCents: number; expenseId: string | null }
+/** 一笔收款的 AA 抵扣详情；active 为 false 表示关联还在，但支出已删除或待核对等原因暂未生效 */
+export interface AaOffsetDetail {
+  offset: { expense: Transaction; amountCents: number; active: boolean } | null;
+  /** 可抵扣的支出候选，按时间远近排列；remainingCents 为扣除退款与其他 AA 后还能抵扣的金额 */
+  candidates: { expense: Transaction; remainingCents: number }[];
+}
 export interface Transaction {
   id: string; occurredAt: string; kind: TransactionKind; amountCents: number; currency: 'CNY';
   description: string; counterparty: string; categoryId: string | null; accountId: string;
@@ -107,6 +122,7 @@ export interface Transaction {
   deletedAt: string | null; version: number; isFixed: boolean;
   transferDirection: TransferDirection | null; categorySource: CategorySource; categoryRuleId: string | null; categoryRuleKeyword: string | null;
   refundAdjustment?: RefundAdjustment;
+  aaAdjustment?: AaAdjustment;
   /** 手动指定的二级标签（tagId 为 null 表示归入「其他」）；仅在账单仍属 categoryId 时生效，缺省按规则推导 */
   tagOverride?: TagOverride;
 }
@@ -123,6 +139,8 @@ export interface TransactionPage {
   summary: {
     expenseCents: number; incomeCents: number; refundCents: number; transferCents: number;
     grossExpenseCents: number; matchedRefundCents: number; unmatchedRefundCents: number;
+    /** aaOffsetCents：本范围支出被 AA 收款抵扣的合计；aaReceivedCents：本范围收到并已抵扣支出的 AA 钱，不计入收入 */
+    aaOffsetCents: number; aaReceivedCents: number;
     transferInCents: number; transferOutCents: number; unknownTransferCents: number;
     transferInCount: number; transferOutCount: number; unknownTransferCount: number;
     expenseCount: number; incomeCount: number; refundCount: number; transferCount: number;
@@ -136,6 +154,7 @@ export interface Summary {
   month: string; expenseCents: number; incomeCents: number; refundCents: number; transferCents: number;
   averageDays: number; dailyAverageExpenseCents: number | null;
   grossExpenseCents: number; matchedRefundCents: number; unmatchedRefundCents: number;
+  aaOffsetCents: number; aaReceivedCents: number;
     transferInCents: number; transferOutCents: number; unknownTransferCents: number;
     transferInCount: number; transferOutCount: number; unknownTransferCount: number;
   netExpenseCents: number; netIncomeCents: number; count: number; pendingCount: number; uncategorizedCount: number;
@@ -254,6 +273,8 @@ export interface CurrentBackup {
   tags?: Tag[]; tagRules?: TagRule[]; transactionTags?: ({ transactionId: string } & TagOverride)[];
   /** 订阅；较早的第 7 版备份没有这一项 */
   subscriptions?: SubscriptionRecord[];
+  /** AA 抵扣关联；较早的第 7 版备份没有这一项 */
+  aaOffsets?: { incomeId: string; expenseId: string; amountCents: number; createdAt: string }[];
 }
 export interface BackupRestoreResult {
   inserted: number; skipped: number; wishlistInserted: number; wishlistSkipped: number;

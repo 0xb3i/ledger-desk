@@ -1,10 +1,10 @@
 import { z } from 'zod';
-import type { DailyTotals, RefundAdjustment, Summary, Transaction, TransactionPage } from '../../shared/contracts';
+import type { DailyTotals, Summary, Transaction, TransactionPage } from '../../shared/contracts';
 import { TRANSACTION_KINDS, getTransactionCashflowKind } from '../../shared/contracts';
 import { ApiError } from '../errors';
 import { currentMonth, elapsedMonthDays, monthBounds, normalizeDate, parseInput, textId } from './domain';
 import type { TransactionRow } from './repository';
-import { effectiveExpenseCents, matchRefunds, projectTransaction, type RefundMatchRow } from './refunds';
+import { aaRowsSql, effectiveExpenseCents, effectiveIncomeCents, matchLedger, projectTransaction, type AaOffsetRow, type Adjustments, type RefundMatchRow } from './refunds';
 import { listTags, loadTagOverrides } from './tags';
 import type { TagOverride } from '../../shared/contracts';
 import { matchTag } from '../../shared/tags';
@@ -64,11 +64,11 @@ export async function listTransactions(db: D1Database, query: Record<string, str
   // Filtering stays in SQL. Matching uses the complete confirmed ledger in the
   // same snapshot, so a search, category filter or page cannot hide a refund.
   const results = await db.batch([
-    db.prepare(refundRowsSql),
+    db.prepare(refundRowsSql), db.prepare(aaRowsSql),
     db.prepare(`SELECT * FROM transactions WHERE ${where} ORDER BY ${orders[options.sort]}`).bind(...bindings),
   ]);
-  const adjustments = matchRefunds(results[0].results as unknown as RefundMatchRow[]);
-  let rows = results[1].results as unknown as TransactionRow[];
+  const adjustments = ledgerAdjustments(results[0], results[1]);
+  let rows = results[2].results as unknown as TransactionRow[];
   if (options.spendCategory) rows = rows.filter(row => effectiveExpenseCents(row, adjustments) > 0);
   const overrides = await loadTagOverrides(db);
   if (options.tagId) {
@@ -95,7 +95,7 @@ const withTagOverride = (transaction: Transaction, overrides: Map<string, TagOve
   return tagOverride ? { ...transaction, tagOverride } : transaction;
 };
 /** 实际支出按「分类 × 二级标签」细分；口径与月汇总一致（已确认、扣除退款、未分类转出单列为「转出」） */
-async function expenseBreakdown(db: D1Database, rows: readonly TransactionRow[], adjustments: Map<string, RefundAdjustment>,
+async function expenseBreakdown(db: D1Database, rows: readonly TransactionRow[], adjustments: Adjustments,
   overrides: Map<string, TagOverride>): Promise<NonNullable<TransactionPage['breakdown']>> {
   const expenses = rows.filter(row => isConfirmed(row) && getTransactionCashflowKind({ kind: row.kind, transferDirection: row.transfer_direction }) === 'expense');
   if (!expenses.length) return [];
@@ -117,29 +117,31 @@ async function expenseBreakdown(db: D1Database, rows: readonly TransactionRow[],
   return [...groups.values()].sort((a, b) => b.amountCents - a.amountCents);
 }
 const confirmed = "deleted_at IS NULL AND review_status = 'confirmed'";
-const refundRowsSql = `SELECT id,account_id,currency,kind,occurred_at,amount_cents,description,counterparty,deleted_at,review_status,transfer_direction
+export const ledgerAdjustments = (refunds: D1Result, offsets: D1Result): Adjustments =>
+  matchLedger(refunds.results as unknown as RefundMatchRow[], offsets.results as unknown as AaOffsetRow[]);
+export const refundRowsSql = `SELECT id,account_id,currency,kind,occurred_at,amount_cents,description,counterparty,deleted_at,review_status,transfer_direction
   FROM transactions WHERE ${confirmed} AND (kind IN ('expense','refund') OR (kind='transfer' AND transfer_direction='outflow'))`;
 
 /** Resolve the current refund relation in one database snapshot, across months and pages. */
 export async function getRefundExpense(db: D1Database, refundId: string): Promise<Transaction> {
-  const [source, ledger, expenses] = await db.batch([
+  const [source, ledger, offsets, expenses] = await db.batch([
     db.prepare('SELECT kind FROM transactions WHERE id=?').bind(refundId),
-    db.prepare(refundRowsSql),
+    db.prepare(refundRowsSql), db.prepare(aaRowsSql),
     db.prepare(`SELECT * FROM transactions WHERE ${confirmed} AND (kind='expense' OR (kind='transfer' AND transfer_direction='outflow'))`),
   ]);
   if (!source.results.length) throw new ApiError(404, 'TRANSACTION_NOT_FOUND', '账单不存在。');
   if ((source.results[0] as { kind: string }).kind !== 'refund') throw new ApiError(422, 'NOT_A_REFUND', '只有退款记录可以查看对应支出。');
-  const adjustments = matchRefunds(ledger.results as unknown as RefundMatchRow[]);
-  const expenseId = adjustments.get(refundId)?.refundExpenseId;
+  const adjustments = ledgerAdjustments(ledger, offsets);
+  const expenseId = adjustments.refunds.get(refundId)?.refundExpenseId;
   const expense = (expenses.results as unknown as TransactionRow[]).find(row => row.id === expenseId);
   if (!expense) throw new ApiError(404, 'REFUND_LINK_UNAVAILABLE', '退款关联已变化，暂时无法找到对应支出，请刷新账单后核对。');
   return withTagOverride(projectTransaction(expense, adjustments), await loadTagOverrides(db));
 }
 const isConfirmed = (row: TransactionRow) => row.deleted_at === null && row.review_status === 'confirmed';
 type AmountTotals = TransactionPage['summary'] & { count: number };
-function aggregateAmounts(rows: readonly TransactionRow[], adjustments: Map<string, RefundAdjustment>): AmountTotals {
+function aggregateAmounts(rows: readonly TransactionRow[], adjustments: Adjustments): AmountTotals {
   const totals = { expenseCents: 0, incomeCents: 0, refundCents: 0, transferCents: 0, grossExpenseCents: 0,
-    matchedRefundCents: 0, unmatchedRefundCents: 0, transferInCents: 0, transferOutCents: 0, unknownTransferCents: 0,
+    matchedRefundCents: 0, unmatchedRefundCents: 0, aaOffsetCents: 0, aaReceivedCents: 0, transferInCents: 0, transferOutCents: 0, unknownTransferCents: 0,
     transferInCount: 0, transferOutCount: 0, unknownTransferCount: 0, expenseCount: 0, incomeCount: 0, refundCount: 0, transferCount: 0, count: 0 };
   for (const row of rows) {
     if (!isConfirmed(row)) continue;
@@ -155,18 +157,26 @@ function aggregateAmounts(rows: readonly TransactionRow[], adjustments: Map<stri
       const net = effectiveExpenseCents(row, adjustments);
       totals.grossExpenseCents += row.amount_cents;
       totals.expenseCents += net;
-      totals.matchedRefundCents += row.amount_cents - net;
+      totals.matchedRefundCents += adjustments.refunds.get(row.id)?.refundedCents ?? 0;
+      totals.aaOffsetCents += adjustments.aa.get(row.id)?.offsetCents ?? 0;
       if (net > 0) totals.expenseCount++;
+    } else if (flow === 'income') {
+      // 已抵扣支出的 AA 部分不算收入；剩余部分（例如提现里混着的其他钱）照常计入
+      const net = effectiveIncomeCents(row, adjustments);
+      totals.incomeCents += net;
+      totals.aaReceivedCents += adjustments.aa.get(row.id)?.offsetCents ?? 0;
+      if (net > 0) totals.incomeCount++;
     } else {
       totals[`${flow}Cents`] += row.amount_cents;
       totals[`${flow}Count`]++;
-      if (row.kind === 'refund' && !adjustments.has(row.id)) totals.unmatchedRefundCents += row.amount_cents;
+      if (row.kind === 'refund' && !adjustments.refunds.has(row.id)) totals.unmatchedRefundCents += row.amount_cents;
     }
   }
-  return { ...totals, netExpenseCents: totals.grossExpenseCents - totals.refundCents,
-    netIncomeCents: totals.incomeCents - totals.grossExpenseCents + totals.refundCents };
+  // 按到账口径：AA 钱与退款一样冲减当期支出，结余不受「改记为抵扣」影响
+  return { ...totals, netExpenseCents: totals.grossExpenseCents - totals.refundCents - totals.aaReceivedCents,
+    netIncomeCents: totals.incomeCents + totals.aaReceivedCents - totals.grossExpenseCents + totals.refundCents };
 }
-function aggregateDaily(rows: readonly TransactionRow[], adjustments: Map<string, RefundAdjustment>): DailyTotals[] {
+function aggregateDaily(rows: readonly TransactionRow[], adjustments: Adjustments): DailyTotals[] {
   const groups = new Map<string, TransactionRow[]>();
   for (const row of rows) {
     if (!isConfirmed(row)) continue;
@@ -190,13 +200,13 @@ function checkSafeNumbers(value: unknown): void {
 export async function getSummary(db: D1Database, month = currentMonth(), now = new Date()): Promise<Summary> {
   const bounds = monthBounds(month);
   const results = await db.batch([
-    db.prepare(refundRowsSql),
+    db.prepare(refundRowsSql), db.prepare(aaRowsSql),
     db.prepare('SELECT * FROM transactions WHERE occurred_at >= ? AND occurred_at < ? ORDER BY occurred_at,id')
       .bind(bounds.previousStart, bounds.end),
     db.prepare('SELECT id,name FROM categories'),
   ]);
-  const adjustments = matchRefunds(results[0].results as unknown as RefundMatchRow[]);
-  const rows = results[1].results as unknown as TransactionRow[];
+  const adjustments = ledgerAdjustments(results[0], results[1]);
+  const rows = results[2].results as unknown as TransactionRow[];
   const current = rows.filter(row => row.occurred_at >= bounds.start);
   const totals = aggregateAmounts(current, adjustments);
   const averageDays = elapsedMonthDays(month, now);
@@ -216,13 +226,13 @@ export async function getSummary(db: D1Database, month = currentMonth(), now = n
     daily.push(days.get(date) ?? { date, expenseCents: 0, incomeCents: 0, refundCents: 0, fixedExpenseCents: 0 });
   }
   const dailyFixedExpenseCents = daily.reduce((sum, day) => sum + day.fixedExpenseCents, 0);
-  const names = new Map((results[2].results as { id: string; name: string }[]).map(row => [row.id, row.name]));
+  const names = new Map((results[3].results as { id: string; name: string }[]).map(row => [row.id, row.name]));
   const [{ tags, rules: tagRules }, overrides] = await Promise.all([listTags(db), loadTagOverrides(db)]);
   const categories = new Map<string, Summary['categories'][number] & { kind: 'expense' | 'income'; tagTotals: Map<string, NonNullable<Summary['categories'][number]['tags']>[number]> }>();
   for (const row of current) {
     const flow = getTransactionCashflowKind({ kind: row.kind, transferDirection: row.transfer_direction });
     if (!isConfirmed(row) || (flow !== 'expense' && flow !== 'income')) continue;
-    const amountCents = flow === 'expense' ? effectiveExpenseCents(row, adjustments) : row.amount_cents;
+    const amountCents = flow === 'expense' ? effectiveExpenseCents(row, adjustments) : effectiveIncomeCents(row, adjustments);
     if (!amountCents) continue;
     const isUncategorizedTransfer = row.kind === 'transfer' && row.category_id === null;
     const bucketId = isUncategorizedTransfer ? 'transfer' : row.category_id;
@@ -247,6 +257,7 @@ export async function getSummary(db: D1Database, month = currentMonth(), now = n
     month, expenseCents: totals.expenseCents, incomeCents: totals.incomeCents, refundCents: totals.refundCents,
     transferCents: totals.transferCents, count: totals.count, grossExpenseCents: totals.grossExpenseCents,
     matchedRefundCents: totals.matchedRefundCents, unmatchedRefundCents: totals.unmatchedRefundCents,
+    aaOffsetCents: totals.aaOffsetCents, aaReceivedCents: totals.aaReceivedCents,
     transferInCents: totals.transferInCents, transferOutCents: totals.transferOutCents, unknownTransferCents: totals.unknownTransferCents,
     transferInCount: totals.transferInCount, transferOutCount: totals.transferOutCount, unknownTransferCount: totals.unknownTransferCount,
     netExpenseCents: totals.netExpenseCents, netIncomeCents: totals.netIncomeCents,

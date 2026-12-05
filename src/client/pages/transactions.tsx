@@ -348,12 +348,15 @@ function BreakdownCard({ items: raw, scoped, onPick }: { items: BreakdownItem[];
 function ReceiptCard({ summary: s, month, date, active }: { summary: TransactionPage['summary']; month: string; date?: string; active: boolean }) {
   const flows = [
     { kind: 'income', label: '收入', amount: s.incomeCents, count: s.incomeCount },
-    { kind: 'expense', label: s.matchedRefundCents > 0 ? '实际支出' : '支出', amount: s.expenseCents, count: s.expenseCount, present: s.grossExpenseCents > 0 },
+    { kind: 'expense', label: s.matchedRefundCents > 0 || s.aaOffsetCents > 0 ? '实际支出' : '支出', amount: s.expenseCents, count: s.expenseCount, present: s.grossExpenseCents > 0 },
     { kind: 'refund', label: '退款到账', amount: s.refundCents, count: s.refundCount },
     { kind: 'transfer', label: '方向待确认', amount: s.unknownTransferCents, count: s.unknownTransferCount },
   ].filter(line => line.present ?? line.count > 0);
   if (!flows.length) return null;
   const single = flows.length === 1, value = single ? flows[0].amount : s.netIncomeCents;
+  const offsetRows: [string, number][] = [['原支出', s.grossExpenseCents],
+    ...(s.matchedRefundCents > 0 ? [['退款抵扣', -s.matchedRefundCents] as [string, number]] : []),
+    ...(s.aaOffsetCents > 0 ? [['AA 抵扣', -s.aaOffsetCents] as [string, number]] : [])];
   const lastDay = new Date(Number(month.slice(0, 4)), Number(month.slice(5)), 0).getDate();
   const period = date ? date.replaceAll('-', '/') : `${month.replace('-', '/')}/01 — ${month.slice(5)}/${lastDay}`;
   const sign = (cents: number) => `${cents < 0 ? '−' : ''}¥${money(Math.abs(cents))}`;
@@ -375,18 +378,19 @@ function ReceiptCard({ summary: s, month, date, active }: { summary: Transaction
             <span className="text-muted-foreground">{f.label}<span className="ml-1.5 text-xs text-muted-foreground/80">{f.count} 笔</span></span>
             <span className="shrink-0 text-foreground/75 tabular-nums">{sign(f.amount)}</span>
           </div>
-          {f.kind === 'expense' && s.matchedRefundCents > 0 && <Breakdown nested title="退款抵扣明细" rows={[['原支出', s.grossExpenseCents], ['退款抵扣', -s.matchedRefundCents]]} />}
+          {f.kind === 'expense' && offsetRows.length > 1 && <Breakdown nested title="抵扣明细" rows={offsetRows} />}
         </div>)}
       </CardContent>}
       <CardFooter className="flex-col items-stretch gap-1 border-t">
         <span className="text-xs text-muted-foreground">{single ? `${flows[0].label}合计` : '收支结余'}</span>
         <span className="text-2xl font-normal text-foreground/85 tabular-nums">{sign(value)}</span>
         {single && flows[0].count > 0 && <span className="text-xs text-muted-foreground">{flows[0].count} 笔{flows[0].label}</span>}
-        {single && flows[0].kind === 'expense' && s.matchedRefundCents > 0 && <Breakdown title="退款抵扣明细" rows={[['原支出', s.grossExpenseCents], ['退款抵扣', -s.matchedRefundCents]]} />}
-        {!single && (s.refundCents > 0 || s.matchedRefundCents > 0) && <Breakdown title="结余明细" rows={[
+        {single && flows[0].kind === 'expense' && offsetRows.length > 1 && <Breakdown title="抵扣明细" rows={offsetRows} />}
+        {!single && (s.refundCents > 0 || s.matchedRefundCents > 0 || s.aaReceivedCents > 0 || s.aaOffsetCents > 0) && <Breakdown title="结余明细" rows={[
           ...(s.incomeCents > 0 ? [['收入', s.incomeCents] as [string, number]] : []),
           ...(s.grossExpenseCents > 0 ? [['原支出', -s.grossExpenseCents] as [string, number]] : []),
           ...(s.refundCents > 0 ? [['退款到账', s.refundCents] as [string, number]] : []),
+          ...(s.aaReceivedCents > 0 ? [['AA 到账', s.aaReceivedCents] as [string, number]] : []),
         ]} />}
         {!single && s.unknownTransferCount > 0 && <Badge variant="outline" className="mt-1 self-start border-brand/40 text-brand">结余未含方向待确认的转账</Badge>}
       </CardFooter>

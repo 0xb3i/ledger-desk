@@ -2,11 +2,12 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { ArrowRight, ChevronDown, ChevronRight, Tags } from 'lucide-react';
 import { toast } from 'sonner';
 import {
-  KIND_LABELS, getTransactionCashflowKind, type Transaction, type TransactionInput, type TransactionKind, type TransferDirection,
+  AA_CATEGORY_ID, KIND_LABELS, getTransactionCashflowKind, type AaOffsetDetail, type Transaction, type TransactionInput, type TransactionKind, type TransferDirection,
 } from '../../shared/contracts';
 import { api, errorMessage } from '@/lib/api';
 import { useApp } from '@/lib/app';
-import { centsToDecimal, dateInShanghai, dateTimeInput, money, signedMoney, transactionKindLabel } from '@/lib/format';
+import { centsToDecimal, dateInShanghai, dateTimeInput, money, netExpenseCents, signedMoney, transactionKindLabel } from '@/lib/format';
+import { AaOffsetDialog } from './aa-offset-dialog';
 import { TAG_ICONS, TransactionTile, categoryName } from '@/lib/category';
 import { autoTag, byPosition, matchTag } from '../../shared/tags';
 import type { TagOverride } from '../../shared/contracts';
@@ -31,7 +32,7 @@ import {
 } from '@/components/ui/alert-dialog';
 
 const SOURCE: Record<Transaction['source'], string> = { manual: '手动记录', shortcut: '快捷指令', import: '导入记录' };
-const ORDER = ['housing', 'food', 'shopping', 'transport', 'leisure', 'health', 'learning', 'other', 'salary', 'other-income'];
+const ORDER = ['housing', 'food', 'shopping', 'transport', 'leisure', 'health', 'learning', 'other', 'salary', AA_CATEGORY_ID, 'other-income'];
 const NONE = '__none__';
 
 export function TransactionSheet({ transaction, onClose, onSaved, onOpen, onTagChange }: {
@@ -97,6 +98,30 @@ function Detail({ transaction: t, onEdit, onSaved, onOpen, onTagChange }: { tran
       onSaved();
     } catch (cause) { setError(errorMessage(cause)); setBusy(''); }
   }
+  // AA 收款：已关联或已归入「AA 钱」的收款先读取关联，其余收款点按钮时再读
+  const aaEligible = flow === 'income' && !t.deletedAt && t.reviewStatus === 'confirmed' && (t.categoryId !== 'salary' || Boolean(t.aaAdjustment));
+  const [aa, setAa] = useState<AaOffsetDetail | null>(null);
+  const [aaOpen, setAaOpen] = useState(false);
+  useEffect(() => {
+    if (!aaEligible || (!t.aaAdjustment && t.categoryId !== AA_CATEGORY_ID)) return;
+    let live = true;
+    api<AaOffsetDetail>(`/transactions/${encodeURIComponent(t.id)}/aa`).then(detail => live && setAa(detail), cause => live && setError(errorMessage(cause)));
+    return () => { live = false; };
+  }, [aaEligible, t.id, t.version, t.aaAdjustment, t.categoryId]);
+  async function openAa() {
+    if (aa) return setAaOpen(true);
+    setBusy('aa'); setError('');
+    try { setAa(await api<AaOffsetDetail>(`/transactions/${encodeURIComponent(t.id)}/aa`)); setAaOpen(true); }
+    catch (cause) { setError(errorMessage(cause)); } finally { setBusy(''); }
+  }
+  async function clearAa() {
+    setBusy('aa-clear'); setError('');
+    try {
+      await api<Transaction>(`/transactions/${encodeURIComponent(t.id)}/aa`, { method: 'DELETE', body: { version: t.version } });
+      toast.success('已取消抵扣，这笔钱重新计入收入');
+      onSaved();
+    } catch (cause) { setError(errorMessage(cause)); setBusy(''); }
+  }
   async function openRefundExpense() {
     setBusy('refund'); setError('');
     try { onOpen(await api<Transaction>(`/transactions/${encodeURIComponent(t.id)}/refund-expense`)); }
@@ -129,7 +154,9 @@ function Detail({ transaction: t, onEdit, onSaved, onOpen, onTagChange }: { tran
     )] as [string, React.ReactNode]] : []),
     ['日期', dateInShanghai(t.occurredAt)],
     ...(t.counterparty && t.counterparty !== t.description ? [['交易对方', <span data-rule-source="counterparty">{t.counterparty}</span>] as [string, React.ReactNode]] : []),
-    ...(flow === 'expense' && t.refundAdjustment ? [['退款抵扣', `¥${money(t.refundAdjustment.refundedCents)}`], ['实际支出', `¥${money(t.refundAdjustment.netExpenseCents)}`]] as [string, React.ReactNode][] : []),
+    ...(flow === 'expense' && t.refundAdjustment ? [['退款抵扣', `¥${money(t.refundAdjustment.refundedCents)}`]] as [string, React.ReactNode][] : []),
+    ...(flow === 'expense' && t.aaAdjustment ? [['AA 抵扣', `¥${money(t.aaAdjustment.offsetCents)}`]] as [string, React.ReactNode][] : []),
+    ...(flow === 'expense' && (t.refundAdjustment || t.aaAdjustment) ? [['实际支出', `¥${money(netExpenseCents(t))}`]] as [string, React.ReactNode][] : []),
     ...(t.note ? [['备注', t.note] as [string, React.ReactNode]] : []),
   ];
   const extra: [string, string][] = [
@@ -170,6 +197,7 @@ function Detail({ transaction: t, onEdit, onSaved, onOpen, onTagChange }: { tran
             {busy === 'refund' ? <><Spinner />正在读取原支出</> : <>查看对应支出<ArrowRight /></>}
           </Button>
         )}
+        {aaEligible && <AaPanel transaction={t} detail={aa} busy={busy} onPick={openAa} onClear={clearAa} onOpen={onOpen} />}
         {ruleFallback && (t.kind === 'expense' || t.kind === 'income') && !t.deletedAt && (
           <div className={cn('flex items-center gap-2.5 rounded-lg border px-3 py-2 text-xs transition-colors', selection ? 'border-brand/35 bg-brand-soft/40' : 'border-border/80 bg-muted/35')}>
             <Tags className={cn('size-3.5 shrink-0', selection ? 'text-brand' : 'text-muted-foreground')} />
@@ -203,6 +231,7 @@ function Detail({ transaction: t, onEdit, onSaved, onOpen, onTagChange }: { tran
           <Button className="ml-auto" disabled={!!busy} onClick={onEdit}>编辑账单</Button>
         </>}
     </SheetFooter>
+    {aaOpen && aa && <AaOffsetDialog income={t} detail={aa} onClose={() => setAaOpen(false)} onSaved={() => { setAaOpen(false); onSaved(); }} />}
     <AlertDialog open={confirmDelete} onOpenChange={setConfirmDelete}>
       <AlertDialogContent>
         <AlertDialogHeader><AlertDialogTitle>删除这笔账单？</AlertDialogTitle><AlertDialogDescription>可在「已删除账单」中恢复。</AlertDialogDescription></AlertDialogHeader>
@@ -210,6 +239,44 @@ function Detail({ transaction: t, onEdit, onSaved, onOpen, onTagChange }: { tran
       </AlertDialogContent>
     </AlertDialog>
   </>;
+}
+
+/* AA 收款：抵扣到哪笔支出、抵扣多少；未关联时给出入口 */
+function AaPanel({ transaction: t, detail, busy, onPick, onClear, onOpen }: {
+  transaction: Transaction; detail: AaOffsetDetail | null; busy: string; onPick: () => void; onClear: () => void; onOpen: (item: Transaction) => void;
+}) {
+  const offset = detail?.offset;
+  if (offset) {
+    const net = t.amountCents - offset.amountCents;
+    return (
+      <div className="grid gap-2.5 rounded-lg border p-3 text-sm">
+        <div className="flex items-baseline justify-between gap-3">
+          <span className="text-muted-foreground">AA 抵扣</span>
+          <span className="tabular-nums">¥{money(offset.amountCents)}</span>
+        </div>
+        <button type="button" onClick={() => onOpen(offset.expense)} className="-mx-1.5 flex items-center gap-2 rounded-md px-1.5 py-1 text-left transition-colors hover:bg-accent/60">
+          <span className="w-11 shrink-0 text-xs text-muted-foreground tabular-nums">{dateInShanghai(offset.expense.occurredAt).slice(5).replace('-', '/')}</span>
+          <span className="min-w-0 flex-1 truncate">{offset.expense.description}</span>
+          <span className="shrink-0 text-muted-foreground tabular-nums">实际支出 ¥{money(netExpenseCents(offset.expense))}</span>
+          <ChevronRight aria-hidden className="size-3.5 shrink-0 text-muted-foreground/60" />
+        </button>
+        {!offset.active
+          ? <span className="text-xs text-brand">对应支出已删除或待核对，暂未抵扣，这笔钱目前计入收入。</span>
+          : net > 0 && <span className="text-xs text-muted-foreground tabular-nums">其余 ¥{money(net)} 仍计入收入</span>}
+        <div className="flex gap-2">
+          <Button type="button" size="sm" variant="outline" disabled={!!busy} onClick={onPick}>{busy === 'aa' && <Spinner />}更换支出</Button>
+          <Button type="button" size="sm" variant="ghost" className="text-muted-foreground" disabled={!!busy} onClick={onClear}>{busy === 'aa-clear' && <Spinner />}取消抵扣</Button>
+        </div>
+      </div>
+    );
+  }
+  const waiting = t.categoryId === AA_CATEGORY_ID;
+  return (
+    <div className={cn('flex items-center gap-3 rounded-lg border px-3 py-2.5 text-sm', waiting ? 'border-brand/30 bg-brand-soft/40' : 'border-border/80')}>
+      <span className="min-w-0 flex-1 text-muted-foreground">{waiting ? '还没选择抵扣的支出，目前计入收入' : '这是朋友转回的 AA 钱？'}</span>
+      <Button type="button" size="sm" variant="outline" className="shrink-0 bg-background" disabled={!!busy} onClick={onPick}>{busy === 'aa' && <Spinner />}抵扣到支出</Button>
+    </div>
+  );
 }
 
 /** 只认同一字段（名称或交易对方）内的划选文字，最长 100 字 */

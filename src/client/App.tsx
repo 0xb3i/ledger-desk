@@ -14,6 +14,7 @@ import { ErrorState, PageLoading } from '@/components/states';
 import { TransactionSheet } from '@/components/transaction-sheet';
 import { WishDialog } from '@/components/wish-dialog';
 import { RuleEditor } from '@/components/rule-manager';
+import { useReleaseWatch } from '@/lib/release-watch';
 const VIEWS = {
   '/overview': lazy(() => import('@/pages/overview')),
   '/transactions': lazy(() => import('@/pages/transactions')),
@@ -26,6 +27,7 @@ const VIEWS = {
 export default function App() {
   const [session, setSession] = useState<{ authenticated: boolean } | null>(null);
   const [sessionError, setSessionError] = useState('');
+  useReleaseWatch();
   useEffect(() => {
     api<{ authenticated: boolean }>('/session').then(setSession).catch(error => setSessionError(errorMessage(error)));
     const expired = () => setSession({ authenticated: false });

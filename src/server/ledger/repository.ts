@@ -1,4 +1,4 @@
-import { getTransactionCashflowKind, type ReviewStatus, type SourceDetails, type Transaction, type TransferDirection } from '../../shared/contracts';
+import { AA_CATEGORY_ID, getTransactionCashflowKind, type ReviewStatus, type SourceDetails, type Transaction, type TransferDirection } from '../../shared/contracts';
 import { ApiError, invalid } from '../errors';
 import { hashPayload, isExplicitWechatTransfer, type NormalizedInput } from './domain';
 import { listCategoryRules, matchCategory } from './classification';
@@ -154,6 +154,7 @@ export async function updateTransaction(db: D1Database, id: string, input: Norma
     }
   } catch (error) { rethrowCategoryReferenceError(error); }
   if (!row) await explainWriteConflict(db, id);
+  await dropStaleAaOffsets(db, previous, row!);
   if (row!.review_status === 'confirmed') {
     await syncFixedExpenses(db);
     return toTransaction(await getTransaction(db, id));
@@ -174,6 +175,16 @@ export async function changeStatus(db: D1Database, id: string, version: number, 
     return toTransaction(await getTransaction(db, id));
   }
   return toTransaction(row!);
+}
+
+const inflow = (row: TransactionRow) => row.kind === 'income' || (row.kind === 'transfer' && row.transfer_direction === 'inflow');
+const outflow = (row: TransactionRow) => row.kind === 'expense' || (row.kind === 'transfer' && row.transfer_direction === 'outflow');
+/** 手动把收款改出「AA 钱」或改成别的类型，就是不再抵扣；支出改成非支出时，指向它的 AA 关联也一并取消 */
+async function dropStaleAaOffsets(db: D1Database, previous: TransactionRow, next: TransactionRow): Promise<void> {
+  if (!inflow(next) || (previous.category_id === AA_CATEGORY_ID && next.category_id !== AA_CATEGORY_ID)) {
+    await db.prepare('DELETE FROM aa_offsets WHERE income_id=?').bind(next.id).run();
+  }
+  if (outflow(previous) && !outflow(next)) await db.prepare('DELETE FROM aa_offsets WHERE expense_id=?').bind(next.id).run();
 }
 
 async function explainWriteConflict(db: D1Database, id: string): Promise<never> {

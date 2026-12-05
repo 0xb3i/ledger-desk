@@ -41,7 +41,7 @@ describe('完整筛选范围的账单聚合', () => {
     expect(first.items).toHaveLength(12); expect(second.items).toHaveLength(6);
     expect(new Set([...first.items, ...second.items].map(item => item.id)).size).toBe(18);
     expect(first.summary).toEqual({ expenseCents: 11400, incomeCents: 5000, refundCents: 700, transferCents: 900,
-      grossExpenseCents: 11400, matchedRefundCents: 0, unmatchedRefundCents: 700,
+      grossExpenseCents: 11400, matchedRefundCents: 0, unmatchedRefundCents: 700, aaOffsetCents: 0, aaReceivedCents: 0,
       transferInCents: 0, transferOutCents: 900, unknownTransferCents: 0, transferInCount: 0, transferOutCount: 1, unknownTransferCount: 0,
       expenseCount: 15, incomeCount: 1, refundCount: 1, transferCount: 1, netExpenseCents: 10700, netIncomeCents: -5700 });
     expect(second.summary).toEqual(first.summary);

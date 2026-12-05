@@ -28,6 +28,7 @@ export const builtinCategorySeeds: readonly Category[] = [
   ['food', '餐饮', 'expense'], ['shopping', '购物', 'expense'], ['transport', '交通', 'expense'],
   ['housing', '居住', 'expense'], ['health', '健康', 'expense'], ['leisure', '休闲', 'expense'],
   ['learning', '学习', 'expense'], ['salary', '工资', 'income'], ['other-income', '其他收入', 'income'], ['other', '其他', 'both'],
+  ['aa', 'AA 钱', 'income'],
 ].map(([id, name, kind]) => ({ id, name, kind: kind as Category['kind'], ...defaultCategoryAppearance(id), version: 1 }));
 export async function listCategories(db: D1Database): Promise<Category[]> {
   return (await db.prepare('SELECT * FROM categories ORDER BY rowid').all()).results.map(mapCategory);

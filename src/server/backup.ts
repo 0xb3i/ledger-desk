@@ -69,7 +69,8 @@ const backupSchema = z.discriminatedUnion('schemaVersion', [
   z.object({ ...backupFields, categories: z.array(categorySchema), schemaVersion: z.literal(7), transactions: z.array(transactionSchema), categoryRules: z.array(ruleSchema), wishlistItems: z.array(wishlistItemSchema), budget: backupBudgetSchema,
     tags: z.array(tagSchema).optional(), tagRules: z.array(tagRuleSchema).optional(),
     transactionTags: z.array(z.object({ transactionId: textId, categoryId: textId, tagId: textId.nullable() })).optional().default([]),
-    subscriptions: z.array(subscriptionBackupSchema).optional().default([]) }),
+    subscriptions: z.array(subscriptionBackupSchema).optional().default([]),
+    aaOffsets: z.array(z.object({ incomeId: textId, expenseId: textId, amountCents: z.number().int().min(1).max(999_999_999_999), createdAt: date })).optional().default([]) }),
 ]);
 
 /** Bound each JSON parameter below D1's row/string limit, including non-ASCII data. */
@@ -106,7 +107,7 @@ function canonicalSourceSql(expression: string): string {
 
 export const backupRoutes = new Hono<ApiEnv>();
 backupRoutes.get('/backup', async c => {
-  const [accounts, categories, transactions, rules, wishlist, budgetRows, tagRows, tagRuleRows, transactionTagRows, subscriptionRows] = await c.env.DB.batch([
+  const [accounts, categories, transactions, rules, wishlist, budgetRows, tagRows, tagRuleRows, transactionTagRows, subscriptionRows, aaRows] = await c.env.DB.batch([
     c.env.DB.prepare('SELECT * FROM accounts ORDER BY id'), c.env.DB.prepare('SELECT * FROM categories ORDER BY id'),
     c.env.DB.prepare('SELECT * FROM transactions ORDER BY id'),
     c.env.DB.prepare('SELECT * FROM category_rules ORDER BY id'),
@@ -115,6 +116,7 @@ backupRoutes.get('/backup', async c => {
     c.env.DB.prepare('SELECT * FROM tags ORDER BY id'), c.env.DB.prepare('SELECT * FROM tag_rules ORDER BY id'),
     c.env.DB.prepare('SELECT * FROM transaction_tags ORDER BY transaction_id'),
     c.env.DB.prepare('SELECT * FROM subscriptions ORDER BY id'),
+    c.env.DB.prepare('SELECT * FROM aa_offsets ORDER BY income_id'),
   ]);
   const transactionRows = transactions.results as unknown as TransactionRow[];
   const receipts: RequestReceipt[] = transactionRows.flatMap(row => row.idempotency_scope === null ? [] : [{
@@ -128,7 +130,9 @@ backupRoutes.get('/backup', async c => {
     tags: (tagRows.results as unknown as TagRow[]).map(toTag), tagRules: (tagRuleRows.results as unknown as TagRuleRow[]).map(toTagRule),
     transactionTags: (transactionTagRows.results as unknown as TransactionTagRow[]).map(row => ({ transactionId: row.transaction_id, categoryId: row.category_id, tagId: row.tag_id })),
     budget: (amount => amount === null || amount === undefined ? null : { amountCents: Number(amount) })((budgetRows.results[0] as { amount_cents: number | null } | undefined)?.amount_cents),
-    subscriptions: (subscriptionRows.results as unknown as SubscriptionRow[]).map(toStoredSubscription) };
+    subscriptions: (subscriptionRows.results as unknown as SubscriptionRow[]).map(toStoredSubscription),
+    aaOffsets: (aaRows.results as { income_id: string; expense_id: string; amount_cents: number; created_at: string }[])
+      .map(row => ({ incomeId: row.income_id, expenseId: row.expense_id, amountCents: row.amount_cents, createdAt: row.created_at })) };
   return c.json({ data });
 });
 backupRoutes.post('/backup/restore', async c => {
@@ -302,6 +306,15 @@ backupRoutes.post('/backup/restore', async c => {
       FROM json_each(?) WHERE EXISTS(SELECT 1 FROM transactions WHERE id=json_extract(value,'$.transaction_id'))
         AND EXISTS(SELECT 1 FROM categories WHERE id=json_extract(value,'$.category_id'))
         AND (json_extract(value,'$.tag_id') IS NULL OR EXISTS(SELECT 1 FROM tags WHERE id=json_extract(value,'$.tag_id'))) ON CONFLICT DO NOTHING`).bind(json));
+  }
+  // AA 抵扣：两笔账目都在时才补入，已有的关联保持现状。
+  const aaOffsets = 'aaOffsets' in input ? input.aaOffsets : [];
+  for (const json of chunks(aaOffsets.map(row => ({ income_id: row.incomeId, expense_id: row.expenseId, amount_cents: row.amountCents, created_at: row.createdAt })))) {
+    statements.push(c.env.DB.prepare(`INSERT INTO aa_offsets(income_id,expense_id,amount_cents,created_at)
+      SELECT json_extract(value,'$.income_id'),json_extract(value,'$.expense_id'),json_extract(value,'$.amount_cents'),json_extract(value,'$.created_at')
+      FROM json_each(?) WHERE json_extract(value,'$.income_id')!=json_extract(value,'$.expense_id')
+        AND EXISTS(SELECT 1 FROM transactions WHERE id=json_extract(value,'$.income_id'))
+        AND EXISTS(SELECT 1 FROM transactions WHERE id=json_extract(value,'$.expense_id')) ON CONFLICT DO NOTHING`).bind(json));
   }
   // Monthly budget: fill it when unset, keep an identical amount, refuse a different existing amount.
   if (backup.budget) {

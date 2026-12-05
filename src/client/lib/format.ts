@@ -69,3 +69,9 @@ export function transactionKindLabel(item: Pick<Transaction, "kind" | "transferD
     ? item.transferDirection === "inflow" ? "转入" : item.transferDirection === "outflow" ? "转出" : "转账"
     : KIND_LABELS[item.kind];
 }
+
+/** 支出扣除退款与 AA 抵扣后的实际金额 */
+export function netExpenseCents(item: Pick<Transaction, "amountCents" | "refundAdjustment" | "aaAdjustment">): number {
+  if (item.aaAdjustment && item.aaAdjustment.expenseId === null) return item.aaAdjustment.netCents;
+  return item.refundAdjustment?.netExpenseCents ?? item.amountCents;
+}

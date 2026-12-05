@@ -1,4 +1,4 @@
-import type { RefundAdjustment, Transaction } from '../../shared/contracts';
+import type { AaAdjustment, RefundAdjustment, Transaction } from '../../shared/contracts';
 import { toTransaction, type TransactionRow } from './repository';
 
 const MATCH_WINDOW_MS = 90 * 86400000;
@@ -121,11 +121,45 @@ export function matchRefunds(rows: readonly RefundMatchRow[]): Map<string, Refun
   }
   return result;
 }
-export function effectiveExpenseCents(row: TransactionRow, adjustments: Map<string, RefundAdjustment>): number {
-  return row.kind === 'expense' || (row.kind === 'transfer' && row.transfer_direction === 'outflow')
-    ? adjustments.get(row.id)?.netExpenseCents ?? row.amount_cents : 0;
+export const aaRowsSql = `SELECT o.income_id,o.expense_id,o.amount_cents,i.amount_cents AS income_amount_cents,e.amount_cents AS expense_amount_cents
+  FROM aa_offsets o JOIN transactions i ON i.id=o.income_id JOIN transactions e ON e.id=o.expense_id
+  WHERE i.deleted_at IS NULL AND i.review_status='confirmed' AND (i.kind='income' OR (i.kind='transfer' AND i.transfer_direction='inflow'))
+    AND e.deleted_at IS NULL AND e.review_status='confirmed' AND (e.kind='expense' OR (e.kind='transfer' AND e.transfer_direction='outflow'))
+  ORDER BY o.created_at,o.income_id`;
+export interface AaOffsetRow { income_id: string; expense_id: string; amount_cents: number; income_amount_cents: number; expense_amount_cents: number }
+/** 退款与 AA 抵扣的读取投影，按账单 ID 查找 */
+export interface Adjustments { refunds: Map<string, RefundAdjustment>; aa: Map<string, AaAdjustment> }
+
+/**
+ * AA 抵扣在退款之后生效：按关联先后依次抵扣，一笔支出扣除退款与先前 AA 后不够抵的关联暂不生效，
+ * 绝不让实际支出变成负数（例如事后又匹配到一笔退款）。
+ */
+export function matchLedger(refundRows: readonly RefundMatchRow[], offsetRows: readonly AaOffsetRow[]): Adjustments {
+  const refunds = matchRefunds(refundRows);
+  const aa = new Map<string, AaAdjustment>();
+  const used = new Map<string, { offsetCents: number; amountCents: number }>();
+  for (const row of offsetRows) {
+    const refunded = refunds.get(row.expense_id)?.refundedCents ?? 0;
+    const prior = used.get(row.expense_id)?.offsetCents ?? 0;
+    if (row.amount_cents > row.income_amount_cents || refunded + prior + row.amount_cents > row.expense_amount_cents) continue;
+    used.set(row.expense_id, { offsetCents: prior + row.amount_cents, amountCents: row.expense_amount_cents });
+    aa.set(row.income_id, { offsetCents: row.amount_cents, netCents: row.income_amount_cents - row.amount_cents, expenseId: row.expense_id });
+  }
+  for (const [expenseId, { offsetCents, amountCents }] of used) {
+    aa.set(expenseId, { offsetCents, netCents: amountCents - (refunds.get(expenseId)?.refundedCents ?? 0) - offsetCents, expenseId: null });
+  }
+  return { refunds, aa };
 }
-export function projectTransaction(row: TransactionRow, adjustments: Map<string, RefundAdjustment>): Transaction {
-  const adjustment = adjustments.get(row.id);
-  return { ...toTransaction(row), ...(adjustment ? { refundAdjustment: adjustment } : {}) };
+const isExpenseFlow = (row: TransactionRow) => row.kind === 'expense' || (row.kind === 'transfer' && row.transfer_direction === 'outflow');
+const isIncomeFlow = (row: TransactionRow) => row.kind === 'income' || (row.kind === 'transfer' && row.transfer_direction === 'inflow');
+export function effectiveExpenseCents(row: TransactionRow, adjustments: Adjustments): number {
+  return isExpenseFlow(row) ? adjustments.aa.get(row.id)?.netCents ?? adjustments.refunds.get(row.id)?.netExpenseCents ?? row.amount_cents : 0;
+}
+/** 计入收入的金额：已抵扣支出的 AA 部分不算收入 */
+export function effectiveIncomeCents(row: TransactionRow, adjustments: Adjustments): number {
+  return isIncomeFlow(row) ? adjustments.aa.get(row.id)?.netCents ?? row.amount_cents : 0;
+}
+export function projectTransaction(row: TransactionRow, adjustments: Adjustments): Transaction {
+  const refund = adjustments.refunds.get(row.id), aa = adjustments.aa.get(row.id);
+  return { ...toTransaction(row), ...(refund ? { refundAdjustment: refund } : {}), ...(aa ? { aaAdjustment: aa } : {}) };
 }

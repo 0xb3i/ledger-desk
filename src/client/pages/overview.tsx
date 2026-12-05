@@ -4,7 +4,7 @@ import { CalendarDays, ChevronRight, Pencil, Plus, ReceiptText, Settings2, Trend
 import type { MonthlyBudget, Summary, Transaction, TransactionPage } from '../../shared/contracts';
 import { api, errorMessage, RequestError, useResource } from '@/lib/api';
 import { spendFilters, useApp, useMonthlySummary } from '@/lib/app';
-import { centsToDecimal, dateInShanghai, dateLabel, money } from '@/lib/format';
+import { centsToDecimal, dateInShanghai, dateLabel, money, netExpenseCents } from '@/lib/format';
 import { CategoryTile, TagTile, categoryColor } from '@/lib/category';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
@@ -118,7 +118,9 @@ export default function Overview() {
       </CardHeader>
       <CardContent className="grid grid-cols-2 gap-x-8 gap-y-5 lg:grid-cols-[1.3fr_1fr_1fr_1fr]">
         <Metric label={<MetricLink label="支出" facts={[
-          ...(s.matchedRefundCents > 0 ? [['原支出', yuan(s.grossExpenseCents)], ['退款抵扣', `−${yuan(s.matchedRefundCents)}`]] as [string, string][] : []),
+          ...(s.matchedRefundCents > 0 || s.aaOffsetCents > 0 ? [['原支出', yuan(s.grossExpenseCents)]] as [string, string][] : []),
+          ...(s.matchedRefundCents > 0 ? [['退款抵扣', `−${yuan(s.matchedRefundCents)}`]] as [string, string][] : []),
+          ...(s.aaOffsetCents > 0 ? [['AA 抵扣', `−${yuan(s.aaOffsetCents)}`]] as [string, string][] : []),
           ['支出笔数', `${s.categories.reduce((a, c) => a + c.count, 0)} 笔`],
           ...(s.dailyAverageExpenseCents !== null ? [['日均支出', yuan(s.dailyAverageExpenseCents)] as [string, string]] : []),
         ]} onView={() => go({ kind: 'expense' })} viewLabel="查看支出账单" />}
@@ -135,6 +137,7 @@ export default function Overview() {
           ...(s.incomeCents ? [['结余率', `${(s.netIncomeCents / s.incomeCents * 100).toFixed(1)}%`] as [string, string]] : []),
           ['收入到账', yuan(s.incomeCents)], ['原始支出', `−${yuan(s.grossExpenseCents)}`],
           ...(s.refundCents ? [['退款到账', `+${yuan(s.refundCents)}`] as [string, string]] : []),
+          ...(s.aaReceivedCents ? [['AA 到账', `+${yuan(s.aaReceivedCents)}`] as [string, string]] : []),
         ]} onView={() => go({})} viewLabel="查看全部账单" disabled={!s.expenseCents && !s.incomeCents && !s.refundCents} />}
           value={<Amount cents={s.netIncomeCents} signed />}
           foot={s.unknownTransferCount ? `另有 ${s.unknownTransferCount} 笔转账方向待确认` : netFoot} />
@@ -335,7 +338,7 @@ function CategorySpendCard({ summary: s, onPick, onOpen }: { summary: Summary; o
             <button key={t.id} onClick={() => onOpen(t)} className="-mx-2 flex items-center gap-3 rounded-md px-2 py-1.5 text-left text-sm transition-colors hover:bg-accent/60">
               <span className="w-9 text-xs text-muted-foreground tabular-nums">{Number(dateInShanghai(t.occurredAt).slice(8))} 日</span>
               <span className="min-w-0 flex-1 truncate">{t.description || '固定支出'}</span>
-              <span className="tabular-nums">{yuan(t.refundAdjustment?.netExpenseCents ?? t.amountCents)}</span>
+              <span className="tabular-nums">{yuan(netExpenseCents(t))}</span>
             </button>
           ))}
         </div>

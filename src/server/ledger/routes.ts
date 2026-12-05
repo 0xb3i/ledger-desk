@@ -7,6 +7,7 @@ import { idempotencyKey, normalizeInput, parseCmb, parseInput, transactionInputS
 import { getRefundExpense, getSummary, listTransactions } from './queries';
 import { changeStatus, createTransaction, updateTransaction } from './repository';
 import { getTagOverride } from './tags';
+import { aaOffsetSchema, clearAaOffset, getAaOffset, setAaOffset } from './aa';
 
 async function readJson(c: Context<ApiEnv>): Promise<unknown> {
   try { return await c.req.json(); }
@@ -17,6 +18,15 @@ export const ledgerRoutes = new Hono<ApiEnv>();
 ledgerRoutes.get('/summary', async (c) => c.json({ data: await getSummary(c.env.DB, c.req.query('month')) }));
 ledgerRoutes.get('/transactions', async (c) => c.json({ data: await listTransactions(c.env.DB, c.req.query()) }));
 ledgerRoutes.get('/transactions/:id/refund-expense', async c => c.json({ data: await getRefundExpense(c.env.DB, c.req.param('id')) }));
+ledgerRoutes.get('/transactions/:id/aa', async c => c.json({ data: await getAaOffset(c.env.DB, c.req.param('id')) }));
+ledgerRoutes.put('/transactions/:id/aa', async c => {
+  const input = parseInput(aaOffsetSchema, await readJson(c));
+  return c.json({ data: await setAaOffset(c.env.DB, c.req.param('id'), input) });
+});
+ledgerRoutes.delete('/transactions/:id/aa', async c => {
+  const { version } = parseInput(versionSchema, await readJson(c));
+  return c.json({ data: await clearAaOffset(c.env.DB, c.req.param('id'), version) });
+});
 ledgerRoutes.post('/transactions', async (c) => {
   const key = idempotencyKey(c.req.header('Idempotency-Key'));
   const input = normalizeInput(parseInput(transactionInputSchema, await readJson(c)));
